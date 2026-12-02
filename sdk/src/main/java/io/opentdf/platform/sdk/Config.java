@@ -55,18 +55,6 @@ public class Config {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (o == null || getClass() != o.getClass()) return false;
-            KASInfo kasInfo = (KASInfo) o;
-            return Objects.equals(URL, kasInfo.URL) && Objects.equals(PublicKey, kasInfo.PublicKey) && Objects.equals(KID, kasInfo.KID) && Objects.equals(Default, kasInfo.Default) && Objects.equals(Algorithm, kasInfo.Algorithm);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(URL, PublicKey, KID, Default, Algorithm);
-        }
-
-        @Override
         public String toString() {
             var sb = new StringBuilder("KASInfo{");
             if (this.URL != null) {

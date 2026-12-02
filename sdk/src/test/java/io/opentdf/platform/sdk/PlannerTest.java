@@ -133,7 +133,16 @@ class PlannerTest {
         var splits = planner.getSplits();
 
         Assertions.assertThat(splits).containsOnlyKeys("");
-        Assertions.assertThat(splits.get("")).containsExactly(resolvedKey);
+
+        List<Config.KASInfo> kasInfoList = splits.get("");
+        Assertions.assertThat(kasInfoList.size()).isEqualTo(1);
+
+        Config.KASInfo kasInfo = kasInfoList.get(0);
+        Assertions.assertThat(kasInfo.KID.equals(resolvedKey.KID)).isTrue();
+        Assertions.assertThat(kasInfo.Algorithm.equals(resolvedKey.Algorithm)).isTrue();
+        Assertions.assertThat(kasInfo.PublicKey.equals(resolvedKey.PublicKey)).isTrue();
+        Assertions.assertThat(kasInfo.URL.equals(resolvedKey.URL)).isTrue();
+
         var request = ArgumentCaptor.forClass(Config.KASInfo.class);
         Mockito.verify(kas, Mockito.never()).getPublicKey(request.capture());
         Mockito.verify(wellknownService).getWellKnownConfigurationBlocking(Mockito.any(), Mockito.anyMap());
