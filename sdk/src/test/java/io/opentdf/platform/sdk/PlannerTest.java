@@ -135,13 +135,13 @@ class PlannerTest {
         Assertions.assertThat(splits).containsOnlyKeys("");
 
         List<Config.KASInfo> kasInfoList = splits.get("");
-        Assertions.assertThat(kasInfoList.size()).isEqualTo(1);
+        Assertions.assertThat(kasInfoList).hasSize(1);
 
         Config.KASInfo kasInfo = kasInfoList.get(0);
-        Assertions.assertThat(kasInfo.KID.equals(resolvedKey.KID)).isTrue();
-        Assertions.assertThat(kasInfo.Algorithm.equals(resolvedKey.Algorithm)).isTrue();
-        Assertions.assertThat(kasInfo.PublicKey.equals(resolvedKey.PublicKey)).isTrue();
-        Assertions.assertThat(kasInfo.URL.equals(resolvedKey.URL)).isTrue();
+        Assertions.assertThat(kasInfo.KID).isEqualTo(resolvedKey.KID);
+        Assertions.assertThat(kasInfo.Algorithm).isEqualTo(resolvedKey.Algorithm);
+        Assertions.assertThat(kasInfo.PublicKey).isEqualTo(resolvedKey.PublicKey);
+        Assertions.assertThat(kasInfo.URL).isEqualTo(resolvedKey.URL);
 
         var request = ArgumentCaptor.forClass(Config.KASInfo.class);
         Mockito.verify(kas, Mockito.never()).getPublicKey(request.capture());
@@ -191,7 +191,7 @@ class PlannerTest {
         assertThat(key.PublicKey).isEqualTo("thepem");
         // the round trip through Algorithm and back must give a string createKeyAccess can parse
         assertThat(key.Algorithm).isEqualTo(wireAlgorithm);
-        assertThat(KeyType.fromString(key.Algorithm).toString()).isEqualTo(wireAlgorithm);
+        assertThat(KeyType.fromString(key.Algorithm)).hasToString(wireAlgorithm);
         Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
         Mockito.verify(wellknownService).getWellKnownConfigurationBlocking(Mockito.any(), Mockito.anyMap());
     }
