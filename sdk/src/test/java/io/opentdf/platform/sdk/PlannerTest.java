@@ -135,10 +135,7 @@ class PlannerTest {
         Assertions.assertThat(splits).containsOnlyKeys("");
         Assertions.assertThat(splits.get("")).containsExactly(resolvedKey);
         var request = ArgumentCaptor.forClass(Config.KASInfo.class);
-        Mockito.verify(kas).getPublicKey(request.capture());
-        assertThat(request.getValue().URL).isEqualTo("https://example.com/base_key");
-        assertThat(request.getValue().KID).isEqualTo("thekid");
-        assertThat(request.getValue().Algorithm).isEqualTo("ec:secp256r1");
+        Mockito.verify(kas, Mockito.never()).getPublicKey(request.capture());
         Mockito.verify(wellknownService).getWellKnownConfigurationBlocking(Mockito.any(), Mockito.anyMap());
     }
 
@@ -155,6 +152,39 @@ class PlannerTest {
                 .isInstanceOf(AutoConfigureException.class)
                 .hasMessage("no default KAS specified; required for grantless plans");
         Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"rsa:2048", "rsa:4096", "ec:secp256r1", "ec:secp384r1", "ec:secp521r1"})
+    void autoconfigureWrapsWithDiscoveredBaseKeyWithoutCallingKas(String wireAlgorithm) {
+        var wellknownService = wellknownService(baseKeyConfiguration(structuredBaseKey(wireAlgorithm)));
+        var kas = Mockito.mock(SDK.KAS.class);
+        // KAS's default key for the algorithm differs from the base key (GAT-2345: swe-rsa-2048 vs r2)
+        var kasDefaultKey = new Config.KASInfo();
+        kasDefaultKey.URL = "https://example.com/base_key";
+        kasDefaultKey.KID = "kas-default-kid";
+        kasDefaultKey.Algorithm = wireAlgorithm;
+        kasDefaultKey.PublicKey = "kas-default-pem";
+        Mockito.when(kas.getPublicKey(Mockito.any())).thenReturn(kasDefaultKey);
+        var services = new FakeServicesBuilder().setWellknownService(wellknownService).setKas(kas).build();
+        var config = configWithUnmappedAttribute();
+        // A different configured default makes loss of the base key's algorithm observable.
+        config.wrappingKeyType = KeyType.RSA2048Key;
+        var planner = new Planner(config, services, Autoconfigure::createGranter);
+
+        var splits = planner.getSplits();
+
+        Assertions.assertThat(splits).containsOnlyKeys("");
+        Assertions.assertThat(splits.get("")).hasSize(1);
+        var key = splits.get("").get(0);
+        assertThat(key.URL).isEqualTo("https://example.com/base_key");
+        assertThat(key.KID).isEqualTo("thekid");
+        assertThat(key.PublicKey).isEqualTo("thepem");
+        // the round trip through Algorithm and back must give a string createKeyAccess can parse
+        assertThat(key.Algorithm).isEqualTo(wireAlgorithm);
+        assertThat(KeyType.fromString(key.Algorithm).toString()).isEqualTo(wireAlgorithm);
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+        Mockito.verify(wellknownService).getWellKnownConfigurationBlocking(Mockito.any(), Mockito.anyMap());
     }
 
     private static Config.TDFConfig configWithUnmappedAttribute() {
