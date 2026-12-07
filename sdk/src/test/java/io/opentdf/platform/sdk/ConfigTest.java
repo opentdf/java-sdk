@@ -87,6 +87,12 @@ class ConfigTest {
         assertEquals(mimeType, config.mimeType);
     }
 
+    @Test
+    void newTDFReaderConfig_shouldDefaultSessionEncryptionMechanismToNull() {
+        Config.TDFReaderConfig config = Config.newTDFReaderConfig();
+        assertThat(config.sessionKeyType).isNull();
+    }
+
     @ParameterizedTest
     @EnumSource(value = KeyType.class, names = {
             "RSA2048Key", "RSA3072Key", "RSA4096Key", "EC256Key", "EC384Key", "EC521Key", "MLKEM768Key", "MLKEM1024Key"

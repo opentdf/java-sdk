@@ -1,6 +1,8 @@
 package io.opentdf.platform.sdk;
 
 import com.connectrpc.ProtocolClientConfig;
+import com.connectrpc.ResponseMessage;
+import com.connectrpc.UnaryBlockingCall;
 import com.connectrpc.extensions.GoogleJavaProtobufStrategy;
 import com.connectrpc.impl.ProtocolClient;
 import com.connectrpc.okhttp.ConnectOkHttpClient;
@@ -14,8 +16,14 @@ import io.grpc.ServerBuilder;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.opentdf.platform.kas.AccessServiceGrpc;
+import io.opentdf.platform.kas.PublicKeyRequest;
+import io.opentdf.platform.kas.PublicKeyResponse;
 import io.opentdf.platform.kas.RewrapRequest;
 import io.opentdf.platform.kas.RewrapResponse;
+import io.opentdf.platform.policy.KeyAccessServer;
+import io.opentdf.platform.policy.kasregistry.KeyAccessServerRegistryServiceClient;
+import io.opentdf.platform.policy.kasregistry.ListKeyAccessServersRequest;
+import io.opentdf.platform.policy.kasregistry.ListKeyAccessServersResponse;
 import io.opentdf.platform.sdk.pqc.bc.MLKEMAlgorithm;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
@@ -23,7 +31,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.interfaces.RSAPublicKey;
@@ -37,12 +50,16 @@ import java.util.function.BiFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * End-to-end tests for {@link KASClient} with {@code BouncyCastleKemProvider} on the classpath:
  * verifies default {@code mlkem:1024} session encryption, automatic one-time {@code rsa:4096}
- * fallback on {@code INVALID_ARGUMENT} {@code clientPublicKey} rejections when omitted, and strict
- * fail-closed behavior for explicit selections and non-{@code clientPublicKey} errors.
+ * fallback on {@code INVALID_ARGUMENT} {@code clientPublicKey} rejections when omitted, strict
+ * fail-closed behavior for explicit selections and non-{@code clientPublicKey} errors, and
+ * independent per-KAS fallback on multi-KAS split-key TDFs.
  */
 class KASClientMLKEMFallbackTest {
 
@@ -238,6 +255,143 @@ class KASClientMLKEMFallbackTest {
                 SDKException.class);
     }
 
+    @Test
+    void multiKasTdfEvaluatesFallbackIndependentlyPerKas() throws Exception {
+        KeyPair kas1Keypair = CryptoUtils.generateRSAKeypair();
+        KeyPair kas2Keypair = CryptoUtils.generateRSAKeypair();
+        List<String> kas1ReceivedKeys = Collections.synchronizedList(new ArrayList<>());
+        List<String> kas2ReceivedKeys = Collections.synchronizedList(new ArrayList<>());
+
+        // KAS 1 supports ML-KEM-1024.
+        Server kas1Server = startServer(new AccessServiceGrpc.AccessServiceImplBase() {
+            @Override
+            public void publicKey(PublicKeyRequest request, StreamObserver<PublicKeyResponse> responseObserver) {
+                responseObserver.onNext(PublicKeyResponse.newBuilder()
+                        .setKid("r1")
+                        .setPublicKey(CryptoUtils.getRSAPublicKeyPEM(kas1Keypair.getPublic()))
+                        .build());
+                responseObserver.onCompleted();
+            }
+
+            @Override
+            public void rewrap(RewrapRequest request, StreamObserver<RewrapResponse> responseObserver) {
+                try {
+                    KASClient.RewrapRequestBody req = decodeRewrapBody(request);
+                    kas1ReceivedKeys.add(req.clientPublicKey);
+                    byte[] dek = new AsymDecryption(kas1Keypair.getPrivate())
+                            .decrypt(Base64.getDecoder().decode(req.keyAccess.wrappedKey));
+                    byte[] rawPub = MLKEMAlgorithm.MLKEM_1024.pubKeyFromPem(req.clientPublicKey);
+                    byte[] wrapped = MLKEMAlgorithm.MLKEM_1024.wrapDEK(rawPub, dek);
+                    responseObserver.onNext(RewrapResponse.newBuilder()
+                            .setEntityWrappedKey(ByteString.copyFrom(wrapped))
+                            .build());
+                    responseObserver.onCompleted();
+                } catch (Exception e) {
+                    responseObserver.onError(e);
+                }
+            }
+        });
+
+        // KAS 2 rejects ML-KEM clientPublicKey with INVALID_ARGUMENT and accepts RSA-4096.
+        Server kas2Server = startServer(new AccessServiceGrpc.AccessServiceImplBase() {
+            @Override
+            public void publicKey(PublicKeyRequest request, StreamObserver<PublicKeyResponse> responseObserver) {
+                responseObserver.onNext(PublicKeyResponse.newBuilder()
+                        .setKid("r2")
+                        .setPublicKey(CryptoUtils.getRSAPublicKeyPEM(kas2Keypair.getPublic()))
+                        .build());
+                responseObserver.onCompleted();
+            }
+
+            @Override
+            public void rewrap(RewrapRequest request, StreamObserver<RewrapResponse> responseObserver) {
+                try {
+                    KASClient.RewrapRequestBody req = decodeRewrapBody(request);
+                    kas2ReceivedKeys.add(req.clientPublicKey);
+                    if (isMlkem1024Pem(req.clientPublicKey)) {
+                        responseObserver.onError(Status.INVALID_ARGUMENT
+                                .withDescription("clientPublicKey unsupported type")
+                                .asRuntimeException());
+                        return;
+                    }
+                    byte[] dek = new AsymDecryption(kas2Keypair.getPrivate())
+                            .decrypt(Base64.getDecoder().decode(req.keyAccess.wrappedKey));
+                    byte[] wrapped = new AsymEncryption(req.clientPublicKey).encrypt(dek);
+                    responseObserver.onNext(RewrapResponse.newBuilder()
+                            .setEntityWrappedKey(ByteString.copyFrom(wrapped))
+                            .build());
+                    responseObserver.onCompleted();
+                } catch (Exception e) {
+                    responseObserver.onError(e);
+                }
+            }
+        });
+
+        try (KASClient kasClient = newKasClient()) {
+            String kas1Url = "http://localhost:" + kas1Server.getPort();
+            String kas2Url = "http://localhost:" + kas2Server.getPort();
+
+            KeyAccessServerRegistryServiceClient kasRegistry = mock(KeyAccessServerRegistryServiceClient.class);
+            ListKeyAccessServersResponse regResponse = ListKeyAccessServersResponse.newBuilder()
+                    .addKeyAccessServers(KeyAccessServer.newBuilder().setUri(kas1Url).build())
+                    .addKeyAccessServers(KeyAccessServer.newBuilder().setUri(kas2Url).build())
+                    .build();
+            when(kasRegistry.listKeyAccessServersBlocking(any(ListKeyAccessServersRequest.class), any()))
+                    .thenReturn(new UnaryBlockingCall<>() {
+                        @Override
+                        public ResponseMessage<ListKeyAccessServersResponse> execute() {
+                            return new ResponseMessage.Success<>(
+                                    regResponse, Collections.emptyMap(), Collections.emptyMap());
+                        }
+
+                        @Override
+                        public void cancel() {}
+                    });
+
+            Config.KASInfo info1 = new Config.KASInfo();
+            info1.URL = kas1Url;
+            info1.KID = "r1";
+            info1.PublicKey = CryptoUtils.getRSAPublicKeyPEM(kas1Keypair.getPublic());
+
+            Config.KASInfo info2 = new Config.KASInfo();
+            info2.URL = kas2Url;
+            info2.KID = "r2";
+            info2.PublicKey = CryptoUtils.getRSAPublicKeyPEM(kas2Keypair.getPublic());
+
+            Config.TDFConfig createConfig = Config.newTDFConfig(
+                    Config.withAutoconfigure(false),
+                    Config.withKasInformation(info1, info2),
+                    Config.withSplitPlan(
+                            new Autoconfigure.KeySplitStep(kas1Url, "split-1"),
+                            new Autoconfigure.KeySplitStep(kas2Url, "split-2")));
+
+            String plaintext = "multi-kas split key payload";
+            ByteArrayOutputStream tdfOut = new ByteArrayOutputStream();
+            TDF tdf = new TDF(new FakeServicesBuilder()
+                    .setKas(kasClient)
+                    .setKeyAccessServerRegistryService(kasRegistry)
+                    .build());
+            tdf.createTDF(new ByteArrayInputStream(plaintext.getBytes(StandardCharsets.UTF_8)), tdfOut, createConfig);
+
+            ByteArrayOutputStream decrypted = new ByteArrayOutputStream();
+            TDF.Reader reader = tdf.loadTDF(inMemoryChannel(tdfOut.toByteArray()),
+                    Config.newTDFReaderConfig(), kas1Url);
+            reader.readPayload(decrypted);
+
+            assertThat(decrypted.toString(StandardCharsets.UTF_8)).isEqualTo(plaintext);
+            // KAS 1 succeeded with ML-KEM-1024 on the first try.
+            assertThat(kas1ReceivedKeys).hasSize(1);
+            assertThat(isMlkem1024Pem(kas1ReceivedKeys.get(0))).isTrue();
+            // KAS 2 rejected ML-KEM-1024 and fell back once to RSA-4096.
+            assertThat(kas2ReceivedKeys).hasSize(2);
+            assertThat(isMlkem1024Pem(kas2ReceivedKeys.get(0))).isTrue();
+            assertThat(parseRsaPublicKey(kas2ReceivedKeys.get(1)).getModulus().bitLength()).isEqualTo(4096);
+        } finally {
+            kas1Server.shutdownNow();
+            kas2Server.shutdownNow();
+        }
+    }
+
     private void assertNoFallbackForStatus(Status status, Class<? extends Throwable> expectedException)
             throws Exception {
         KeyPair serverKeypair = CryptoUtils.generateRSAKeypair();
@@ -323,5 +477,59 @@ class KASClientMLKEMFallbackTest {
                 .replaceAll("\\s", "");
         byte[] der = Base64.getDecoder().decode(base64);
         return (RSAPublicKey) KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
+    }
+
+    private static SeekableByteChannel inMemoryChannel(byte[] data) {
+        return new SeekableByteChannel() {
+            private int pos = 0;
+            private boolean open = true;
+
+            @Override
+            public int read(ByteBuffer dst) {
+                if (pos >= data.length) {
+                    return -1;
+                }
+                int toRead = Math.min(dst.remaining(), data.length - pos);
+                dst.put(data, pos, toRead);
+                pos += toRead;
+                return toRead;
+            }
+
+            @Override
+            public int write(ByteBuffer src) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public long position() {
+                return pos;
+            }
+
+            @Override
+            public SeekableByteChannel position(long newPosition) {
+                pos = (int) newPosition;
+                return this;
+            }
+
+            @Override
+            public long size() {
+                return data.length;
+            }
+
+            @Override
+            public SeekableByteChannel truncate(long size) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public boolean isOpen() {
+                return open;
+            }
+
+            @Override
+            public void close() {
+                open = false;
+            }
+        };
     }
 }
