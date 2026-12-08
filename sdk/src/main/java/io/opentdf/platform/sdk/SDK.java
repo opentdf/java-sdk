@@ -75,6 +75,14 @@ public class SDK implements AutoCloseable {
     public interface KAS extends AutoCloseable {
         Config.KASInfo getPublicKey(Config.KASInfo kasInfo);
 
+        /**
+         * Unwraps a key access object via KAS rewrap.
+         *
+         * @param keyAccess      key access object from the TDF manifest
+         * @param policy         base64-encoded policy from the TDF manifest
+         * @param sessionKeyType explicit session encryption mechanism, or {@code null} to use the
+         *                       SDK default ({@code mlkem:1024} with automatic {@code rsa:4096} fallback)
+         */
         byte[] unwrap(Manifest.KeyAccess keyAccess, String policy,
                       KeyType sessionKeyType);
 

@@ -33,9 +33,11 @@ import java.time.Instant;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.regex.Pattern;
 
 import static io.opentdf.platform.sdk.TDF.GLOBAL_KEY_SALT;
 
@@ -45,6 +47,11 @@ import static io.opentdf.platform.sdk.TDF.GLOBAL_KEY_SALT;
  * and manage key caches.
  */
 class KASClient implements SDK.KAS {
+
+    private static final KeyType DEFAULT_SESSION_ENCRYPTION_MECHANISM = KeyType.MLKEM1024Key;
+    private static final KeyType FALLBACK_SESSION_ENCRYPTION_MECHANISM = KeyType.RSA4096Key;
+    private static final Pattern CLIENT_PUBLIC_KEY_ERROR_PATTERN =
+            Pattern.compile("client\\s*public\\s*key", Pattern.CASE_INSENSITIVE);
 
     private final OkHttpClient httpClient;
     private final BiFunction<OkHttpClient, String, ProtocolClient> protocolClientFactory;
@@ -196,10 +203,15 @@ class KASClient implements SDK.KAS {
         return new SessionKeyMaterial(rsaKey.publicKeyPem, null, null, rsaKey.decryptor);
     }
 
-    private SessionKeyMaterial generateSessionKeyMaterial(KeyType sessionKeyType) {
-        if (sessionKeyType == null) {
-            throw new SDKException("Unsupported session encryption mechanism: null");
+    static boolean isClientPublicKeyRejection(ConnectException e) {
+        if (e == null || e.getCode() != Code.INVALID_ARGUMENT) {
+            return false;
         }
+        String message = e.getMessage();
+        return message != null && CLIENT_PUBLIC_KEY_ERROR_PATTERN.matcher(message).find();
+    }
+
+    private SessionKeyMaterial generateSessionKeyMaterial(KeyType sessionKeyType) {
         switch (sessionKeyType) {
             case EC256Key:
             case EC384Key:
@@ -226,6 +238,24 @@ class KASClient implements SDK.KAS {
                 return rsaSessionKeyMaterial(rsa4096SessionKey);
             default:
                 throw new SDKException("Unsupported session encryption mechanism: " + sessionKeyType);
+        }
+    }
+
+    private SessionKeyMaterial tryGenerateDefaultMlkemSessionKey() {
+        Optional<KemProvider> provider = KemProviders.find(DEFAULT_SESSION_ENCRYPTION_MECHANISM);
+        if (provider.isEmpty()) {
+            log.debug("No KemProvider registered for {}; using {} for default rewrap session encryption",
+                    DEFAULT_SESSION_ENCRYPTION_MECHANISM, FALLBACK_SESSION_ENCRYPTION_MECHANISM);
+            return null;
+        }
+        try {
+            KemProvider.KemSessionKey kemSessionKey =
+                    provider.get().generateSessionKey(DEFAULT_SESSION_ENCRYPTION_MECHANISM);
+            return new SessionKeyMaterial(kemSessionKey.publicKeyPEM(), null, kemSessionKey, null);
+        } catch (UnsupportedOperationException e) {
+            log.debug("Registered KemProvider cannot generate {} session keys ({}); using {} for default rewrap",
+                    DEFAULT_SESSION_ENCRYPTION_MECHANISM, e.getMessage(), FALLBACK_SESSION_ENCRYPTION_MECHANISM);
+            return null;
         }
     }
 
@@ -264,14 +294,60 @@ class KASClient implements SDK.KAS {
     }
 
     @Override
-    public byte[] unwrap(Manifest.KeyAccess keyAccess, String policy,  KeyType sessionKeyType) {
-        try (SessionKeyMaterial keyMaterial = generateSessionKeyMaterial(sessionKeyType)) {
-            return rewrap(keyAccess, policy, sessionKeyType, keyMaterial);
+    public byte[] unwrap(Manifest.KeyAccess keyAccess, String policy, KeyType sessionKeyType) {
+        if (sessionKeyType != null) {
+            // Explicit caller selection: validate strictly and fail closed (never fall back).
+            try (SessionKeyMaterial keyMaterial = generateSessionKeyMaterial(sessionKeyType)) {
+                return rewrapOrThrow(keyAccess, policy, sessionKeyType, keyMaterial);
+            }
+        }
+
+        // Omitted (auto-default): prefer mlkem:1024, falling back to rsa:4096 when no ML-KEM
+        // provider can generate session keys (e.g., fips profile) or when the KAS rejects
+        // the mlkem:1024 clientPublicKey with INVALID_ARGUMENT.
+        SessionKeyMaterial defaultMaterial = tryGenerateDefaultMlkemSessionKey();
+        if (defaultMaterial == null) {
+            return unwrapWithFallback(keyAccess, policy);
+        }
+
+        try (SessionKeyMaterial keyMaterial = defaultMaterial) {
+            return rewrap(keyAccess, policy, DEFAULT_SESSION_ENCRYPTION_MECHANISM, keyMaterial);
+        } catch (ConnectException e) {
+            if (isClientPublicKeyRejection(e)) {
+                log.warn("KAS {} rejected {} clientPublicKey ({}); falling back to {} for rewrap",
+                        keyAccess.url, DEFAULT_SESSION_ENCRYPTION_MECHANISM, e.getMessage(),
+                        FALLBACK_SESSION_ENCRYPTION_MECHANISM);
+                return unwrapWithFallback(keyAccess, policy);
+            }
+            throw translateRewrapError(e);
         }
     }
 
-    private byte[] rewrap(Manifest.KeyAccess keyAccess, String policy, KeyType sessionKeyType,
+    private byte[] unwrapWithFallback(Manifest.KeyAccess keyAccess, String policy) {
+        try (SessionKeyMaterial fallbackMaterial = generateSessionKeyMaterial(FALLBACK_SESSION_ENCRYPTION_MECHANISM)) {
+            return rewrapOrThrow(keyAccess, policy, FALLBACK_SESSION_ENCRYPTION_MECHANISM, fallbackMaterial);
+        }
+    }
+
+    private byte[] rewrapOrThrow(Manifest.KeyAccess keyAccess, String policy, KeyType sessionKeyType,
             SessionKeyMaterial keyMaterial) {
+        try {
+            return rewrap(keyAccess, policy, sessionKeyType, keyMaterial);
+        } catch (ConnectException e) {
+            throw translateRewrapError(e);
+        }
+    }
+
+    private static SDKException translateRewrapError(ConnectException e) {
+        if (e.getCode() == Code.INVALID_ARGUMENT) {
+            // 400 Bad Request
+            return new KasBadRequestException("rewrap request 400: " + e);
+        }
+        return new SDKException("error unwrapping key", e);
+    }
+
+    private byte[] rewrap(Manifest.KeyAccess keyAccess, String policy, KeyType sessionKeyType,
+            SessionKeyMaterial keyMaterial) throws ConnectException {
         RewrapRequestBody body = new RewrapRequestBody();
         body.policy = policy;
         body.clientPublicKey = keyMaterial.publicKeyPem;
@@ -296,17 +372,8 @@ class KASClient implements SDK.KAS {
                 .newBuilder()
                 .setSignedRequestToken(jwt.serialize())
                 .build();
-        RewrapResponse response;
         var req = getStub(keyAccess.url).rewrapBlocking(request, Collections.emptyMap()).execute();
-        try {
-            response = RequestHelper.getOrThrow(req);
-        } catch (ConnectException e) {
-            if (e.getCode() == Code.INVALID_ARGUMENT) {
-                // 400 Bad Request
-                throw new KasBadRequestException("rewrap request 400: " + e);
-            }
-            throw new SDKException("error unwrapping key", e);
-        }
+        RewrapResponse response = RequestHelper.getOrThrow(req);
 
         var wrappedKey = response.getEntityWrappedKey().toByteArray();
         return unwrapResponseKey(sessionKeyType, keyMaterial, response, wrappedKey);
