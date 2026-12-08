@@ -55,6 +55,9 @@ class KASClient implements SDK.KAS {
     // immutable RsaSessionKey so no thread can see a private key without its
     // matching public PEM.
     private final ConcurrentHashMap<Integer, RsaSessionKey> rsaSessionKeys = new ConcurrentHashMap<>();
+    private final Object rsa2048SessionKeyLock = new Object();
+    private final Object rsa3072SessionKeyLock = new Object();
+    private final Object rsa4096SessionKeyLock = new Object();
     private KASKeyCache kasKeyCache;
 
     private static final Logger log = LoggerFactory.getLogger(KASClient.class);
@@ -162,12 +165,35 @@ class KASClient implements SDK.KAS {
     }
 
     private RsaSessionKey getOrCreateRsaSessionKey(int keySize) {
-        return rsaSessionKeys.computeIfAbsent(keySize, size -> {
-            var encryptionKeypair = CryptoUtils.generateRSAKeypair(size);
-            return new RsaSessionKey(
-                    new AsymDecryption(encryptionKeypair.getPrivate()),
-                    CryptoUtils.getRSAPublicKeyPEM(encryptionKeypair.getPublic()));
-        });
+        RsaSessionKey key = rsaSessionKeys.get(keySize);
+        if (key != null) {
+            return key;
+        }
+
+        synchronized (rsaSessionKeyLock(keySize)) {
+            key = rsaSessionKeys.get(keySize);
+            if (key == null) {
+                var encryptionKeypair = CryptoUtils.generateRSAKeypair(keySize);
+                key = new RsaSessionKey(
+                        new AsymDecryption(encryptionKeypair.getPrivate()),
+                        CryptoUtils.getRSAPublicKeyPEM(encryptionKeypair.getPublic()));
+                rsaSessionKeys.put(keySize, key);
+            }
+            return key;
+        }
+    }
+
+    private Object rsaSessionKeyLock(int keySize) {
+        switch (keySize) {
+            case 2048:
+                return rsa2048SessionKeyLock;
+            case 3072:
+                return rsa3072SessionKeyLock;
+            case 4096:
+                return rsa4096SessionKeyLock;
+            default:
+                throw new IllegalArgumentException("Unsupported RSA session key size: " + keySize);
+        }
     }
 
     private static void validateSessionEncryptionMechanism(KeyType sessionKeyType) {
