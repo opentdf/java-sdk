@@ -34,7 +34,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 
 import static io.opentdf.platform.sdk.TDF.GLOBAL_KEY_SALT;
@@ -50,11 +50,11 @@ class KASClient implements SDK.KAS {
     private final BiFunction<OkHttpClient, String, ProtocolClient> protocolClientFactory;
     private final boolean usePlaintext;
     private final JWSSigner signer;
-    // RSA session keypair, generated on the first RSA unwrap() and reused after
-    // that. Both halves are published together through this one reference, so a
-    // thread can never see the private key without its matching public PEM.
-    private final AtomicReference<RsaSessionKey> rsaSessionKey = new AtomicReference<>();
-    private final Object rsaSessionKeyLock = new Object();
+    // RSA session keypairs cached lazily per key size (2048, 3072, or 4096) and reused
+    // across rewrap calls. Each entry publishes both halves together inside an
+    // immutable RsaSessionKey so no thread can see a private key without its
+    // matching public PEM.
+    private final ConcurrentHashMap<Integer, RsaSessionKey> rsaSessionKeys = new ConcurrentHashMap<>();
     private KASKeyCache kasKeyCache;
 
     private static final Logger log = LoggerFactory.getLogger(KASClient.class);
@@ -161,27 +161,23 @@ class KASClient implements SDK.KAS {
         }
     }
 
-    // Double-checked locking on a single reference: the fast path returns an
-    // already-published keypair; the lock keeps two concurrent first callers
-    // from generating different keypairs.
-    private RsaSessionKey getOrCreateRsaSessionKey() {
-        RsaSessionKey key = rsaSessionKey.get();
-        if (key == null) {
-            synchronized (rsaSessionKeyLock) {
-                key = rsaSessionKey.get();
-                if (key == null) {
-                    var encryptionKeypair = CryptoUtils.generateRSAKeypair();
-                    key = new RsaSessionKey(
-                            new AsymDecryption(encryptionKeypair.getPrivate()),
-                            CryptoUtils.getRSAPublicKeyPEM(encryptionKeypair.getPublic()));
-                    rsaSessionKey.set(key);
-                }
-            }
+    private RsaSessionKey getOrCreateRsaSessionKey(int keySize) {
+        return rsaSessionKeys.computeIfAbsent(keySize, size -> {
+            var encryptionKeypair = CryptoUtils.generateRSAKeypair(size);
+            return new RsaSessionKey(
+                    new AsymDecryption(encryptionKeypair.getPrivate()),
+                    CryptoUtils.getRSAPublicKeyPEM(encryptionKeypair.getPublic()));
+        });
+    }
+
+    private static void validateSessionEncryptionMechanism(KeyType sessionKeyType) {
+        if (!KeyType.isSupportedSessionEncryptionMechanism(sessionKeyType)) {
+            throw new SDKException("Unsupported session encryption mechanism: " + sessionKeyType);
         }
-        return key;
     }
 
     private SessionKeyMaterial generateSessionKeyMaterial(KeyType sessionKeyType) {
+        validateSessionEncryptionMechanism(sessionKeyType);
         if (sessionKeyType.isEc()) {
             var curve = sessionKeyType.getECCurve();
             ECKeyPair ecKeyPair = new ECKeyPair(curve);
@@ -196,8 +192,11 @@ class KASClient implements SDK.KAS {
             }
             return new SessionKeyMaterial(kemSessionKey.publicKeyPEM(), null, kemSessionKey, null);
         }
-        RsaSessionKey rsaKey = getOrCreateRsaSessionKey();
-        return new SessionKeyMaterial(rsaKey.publicKeyPem, null, null, rsaKey.decryptor);
+        if (sessionKeyType.isRsa()) {
+            RsaSessionKey rsaKey = getOrCreateRsaSessionKey(sessionKeyType.getRsaKeySize());
+            return new SessionKeyMaterial(rsaKey.publicKeyPem, null, null, rsaKey.decryptor);
+        }
+        throw new SDKException("Unsupported session encryption mechanism: " + sessionKeyType);
     }
 
     private byte[] unwrapResponseKey(
@@ -228,7 +227,10 @@ class KASClient implements SDK.KAS {
             }
             return keyMaterial.kemSessionKey.unwrapDEK(wrappedKey);
         }
-        return keyMaterial.rsaDecryptor.decrypt(wrappedKey);
+        if (sessionKeyType.isRsa()) {
+            return keyMaterial.rsaDecryptor.decrypt(wrappedKey);
+        }
+        throw new SDKException("Unsupported session encryption mechanism: " + sessionKeyType);
     }
 
     @Override

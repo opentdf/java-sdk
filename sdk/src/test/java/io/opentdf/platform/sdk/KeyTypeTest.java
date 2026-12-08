@@ -28,6 +28,7 @@ class KeyTypeTest {
     @Test
     void testFromString() {
         assertEquals(KeyType.RSA2048Key, KeyType.fromString("rsa:2048"));
+        assertEquals(KeyType.RSA3072Key, KeyType.fromString("rsa:3072"));
         assertEquals(KeyType.RSA4096Key, KeyType.fromString("rsa:4096"));
         assertEquals(KeyType.EC256Key, KeyType.fromString("ec:secp256r1"));
         assertEquals(KeyType.EC384Key, KeyType.fromString("ec:secp384r1"));
@@ -84,5 +85,16 @@ class KeyTypeTest {
         assertEquals(KeyType.EC256Key, KeyType.fromPublicKeyAlgorithm(KAS_PUBLIC_KEY_ALG_ENUM_EC_SECP256R1));
         assertEquals(KeyType.EC384Key, KeyType.fromPublicKeyAlgorithm(KAS_PUBLIC_KEY_ALG_ENUM_EC_SECP384R1));
         assertEquals(KeyType.EC521Key, KeyType.fromPublicKeyAlgorithm(KAS_PUBLIC_KEY_ALG_ENUM_EC_SECP521R1));
+    }
+
+    @Test
+    void testRsa3072KeyProperties() {
+        assertTrue(KeyType.RSA3072Key.isRsa());
+        assertEquals(3072, KeyType.RSA3072Key.getRsaKeySize());
+        assertTrue(KeyType.isSupportedSessionEncryptionMechanism(KeyType.RSA3072Key));
+        assertFalse(KeyType.RSA3072Key.isEc());
+        assertThrows(IllegalStateException.class, KeyType.RSA3072Key::getECCurve);
+        var failure = assertThrows(IllegalArgumentException.class, KeyType.RSA3072Key::getAlgorithm);
+        assertEquals("No policy algorithm for key type: rsa:3072", failure.getMessage());
     }
 }

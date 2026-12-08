@@ -27,9 +27,13 @@ import io.opentdf.platform.kas.RewrapResponse;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
+import java.security.KeyFactory;
 import java.security.interfaces.RSAPublicKey;
+import java.security.spec.X509EncodedKeySpec;
 import java.text.ParseException;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -434,6 +438,92 @@ public class KASClientTest {
         var c2 = httpsKASClient.getStub("example.org:80");
         assertThat(lastAddress.get()).isEqualTo("http://example.org:80");
         assertThat(c1).isSameAs(c2);
+    }
+
+    @Test
+    void testRsa2048Rsa3072AndRsa4096UseDistinctKeySizesAndCachePerSize() throws Exception {
+        var dpopKeypair = CryptoUtils.generateRSAKeypair();
+        var dpopKey = new RSAKey.Builder((RSAPublicKey) dpopKeypair.getPublic()).privateKey(dpopKeypair.getPrivate())
+                .build();
+        var serverKeypair = CryptoUtils.generateRSAKeypair();
+        List<String> receivedClientKeys = Collections.synchronizedList(new ArrayList<>());
+
+        AccessServiceGrpc.AccessServiceImplBase accessService = new AccessServiceGrpc.AccessServiceImplBase() {
+            @Override
+            public void rewrap(RewrapRequest request, StreamObserver<RewrapResponse> responseObserver) {
+                try {
+                    var requestBodyJson = SignedJWT.parse(request.getSignedRequestToken())
+                            .getJWTClaimsSet().getStringClaim("requestBody");
+                    var req = new Gson().fromJson(requestBodyJson, KASClient.RewrapRequestBody.class);
+                    receivedClientKeys.add(req.clientPublicKey);
+                    var dek = new AsymDecryption(serverKeypair.getPrivate())
+                            .decrypt(Base64.getDecoder().decode(req.keyAccess.wrappedKey));
+                    var rewrapped = new AsymEncryption(req.clientPublicKey).encrypt(dek);
+                    responseObserver.onNext(
+                            RewrapResponse.newBuilder().setEntityWrappedKey(ByteString.copyFrom(rewrapped)).build());
+                    responseObserver.onCompleted();
+                } catch (Exception e) {
+                    responseObserver.onError(e);
+                }
+            }
+        };
+
+        Server rewrapServer = startServer(accessService);
+        try (var kas = new KASClient(httpClient, aclientFactory, new DefaultSrtSigner(dpopKey), true)) {
+            Manifest.KeyAccess keyAccess = new Manifest.KeyAccess();
+            keyAccess.url = "http://localhost:" + rewrapServer.getPort();
+            byte[] plaintextKey = new byte[32];
+            new Random().nextBytes(plaintextKey);
+            keyAccess.wrappedKey = Base64.getEncoder().encodeToString(
+                    new AsymEncryption(serverKeypair.getPublic()).encrypt(plaintextKey));
+
+            assertThat(kas.unwrap(keyAccess, "the policy", KeyType.RSA2048Key)).containsExactly(plaintextKey);
+            assertThat(kas.unwrap(keyAccess, "the policy", KeyType.RSA3072Key)).containsExactly(plaintextKey);
+            assertThat(kas.unwrap(keyAccess, "the policy", KeyType.RSA4096Key)).containsExactly(plaintextKey);
+            assertThat(kas.unwrap(keyAccess, "the policy", KeyType.RSA2048Key)).containsExactly(plaintextKey);
+            assertThat(kas.unwrap(keyAccess, "the policy", KeyType.RSA3072Key)).containsExactly(plaintextKey);
+            assertThat(kas.unwrap(keyAccess, "the policy", KeyType.RSA4096Key)).containsExactly(plaintextKey);
+        } finally {
+            rewrapServer.shutdownNow();
+        }
+
+        assertThat(receivedClientKeys.size()).isEqualTo(6);
+        assertThat(parseRsaPublicKey(receivedClientKeys.get(0)).getModulus().bitLength()).isEqualTo(2048);
+        assertThat(parseRsaPublicKey(receivedClientKeys.get(1)).getModulus().bitLength()).isEqualTo(3072);
+        assertThat(parseRsaPublicKey(receivedClientKeys.get(2)).getModulus().bitLength()).isEqualTo(4096);
+        // Cached per key size: repeated calls reuse the same PEM for each size.
+        assertThat(receivedClientKeys.get(3)).isEqualTo(receivedClientKeys.get(0));
+        assertThat(receivedClientKeys.get(4)).isEqualTo(receivedClientKeys.get(1));
+        assertThat(receivedClientKeys.get(5)).isEqualTo(receivedClientKeys.get(2));
+        assertThat(receivedClientKeys.get(0)).isNotEqualTo(receivedClientKeys.get(1));
+        assertThat(receivedClientKeys.get(1)).isNotEqualTo(receivedClientKeys.get(2));
+        assertThat(receivedClientKeys.get(0)).isNotEqualTo(receivedClientKeys.get(2));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = KeyType.class, names = {
+            "HybridXWingKey", "HybridSecp256r1MLKEM768Key", "HybridSecp384r1MLKEM1024Key"
+    })
+    void testUnsupportedSessionEncryptionMechanismRejectedBeforeRewrap(KeyType unsupported) {
+        var dpopKeypair = CryptoUtils.generateRSAKeypair();
+        var dpopKey = new RSAKey.Builder((RSAPublicKey) dpopKeypair.getPublic()).privateKey(dpopKeypair.getPrivate())
+                .build();
+        try (var kas = new KASClient(httpClient, aclientFactory, new DefaultSrtSigner(dpopKey), true)) {
+            Manifest.KeyAccess keyAccess = new Manifest.KeyAccess();
+            keyAccess.url = "http://localhost:1";
+            var thrown = assertThrows(SDKException.class,
+                    () -> kas.unwrap(keyAccess, "the policy", unsupported));
+            assertThat(thrown.getMessage()).contains("Unsupported session encryption mechanism: " + unsupported);
+        }
+    }
+
+    private static RSAPublicKey parseRsaPublicKey(String pem) throws Exception {
+        String base64 = pem
+                .replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "")
+                .replaceAll("\\s", "");
+        byte[] der = Base64.getDecoder().decode(base64);
+        return (RSAPublicKey) KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
     }
 
     private static Server startServer(AccessServiceGrpc.AccessServiceImplBase accessService) throws IOException {

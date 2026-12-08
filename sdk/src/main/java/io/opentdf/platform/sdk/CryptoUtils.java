@@ -33,13 +33,17 @@ public class CryptoUtils {
     }
 
     public static KeyPair generateRSAKeypair() {
+        return generateRSAKeypair(KEYPAIR_SIZE);
+    }
+
+    public static KeyPair generateRSAKeypair(int keySize) {
         KeyPairGenerator kpg;
         try {
             kpg = KeyPairGenerator.getInstance("RSA");
         } catch (NoSuchAlgorithmException e) {
             throw new SDKException("error creating keypair", e);
         }
-        kpg.initialize(KEYPAIR_SIZE);
+        kpg.initialize(keySize);
         return kpg.generateKeyPair();
     }
 

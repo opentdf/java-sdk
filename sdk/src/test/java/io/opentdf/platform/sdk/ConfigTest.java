@@ -1,8 +1,11 @@
 package io.opentdf.platform.sdk;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -82,5 +85,45 @@ class ConfigTest {
         final String mimeType = "application/pdf";
         Config.TDFConfig config = Config.newTDFConfig(Config.withMimeType(mimeType));
         assertEquals(mimeType, config.mimeType);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = KeyType.class, names = {
+            "RSA2048Key", "RSA3072Key", "RSA4096Key", "EC256Key", "EC384Key", "EC521Key", "MLKEM768Key", "MLKEM1024Key"
+    })
+    void withSessionEncryptionMechanism_shouldAcceptSupportedMechanisms(KeyType mechanism) {
+        Config.TDFReaderConfig config = Config.newTDFReaderConfig(
+                Config.WithSessionEncryptionMechanism(mechanism));
+        assertThat(config.sessionKeyType).isEqualTo(mechanism);
+    }
+
+    @Test
+    void withSessionEncryptionMechanism_shouldRejectNull() {
+        assertThatThrownBy(() -> Config.WithSessionEncryptionMechanism(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be null");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = KeyType.class, names = {
+            "HybridXWingKey", "HybridSecp256r1MLKEM768Key", "HybridSecp384r1MLKEM1024Key"
+    })
+    void withSessionEncryptionMechanism_shouldRejectUnsupportedMechanisms(KeyType mechanism) {
+        assertThatThrownBy(() -> Config.WithSessionEncryptionMechanism(mechanism))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported session encryption mechanism");
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void deprecatedWithSessionKeyType_shouldDelegateToWithSessionEncryptionMechanism() {
+        Config.TDFReaderConfig config = Config.newTDFReaderConfig(
+                Config.WithSessionKeyType(KeyType.RSA4096Key));
+        assertThat(config.sessionKeyType).isEqualTo(KeyType.RSA4096Key);
+
+        assertThatThrownBy(() -> Config.WithSessionKeyType(null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> Config.WithSessionKeyType(KeyType.HybridXWingKey))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }
