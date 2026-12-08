@@ -17,16 +17,21 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+
+import io.opentdf.platform.sdk.KeyType;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CommandTest {
 
     private final PrintStream originalOut = System.out;
+    private final PrintStream originalErr = System.err;
 
     @AfterEach
-    void restoreStdout() {
+    void restoreStreams() {
         System.setOut(originalOut);
+        System.setErr(originalErr);
     }
 
     private String captureStdout(Runnable action) {
@@ -36,6 +41,17 @@ class CommandTest {
             action.run();
         } finally {
             System.setOut(originalOut);
+        }
+        return captured.toString(StandardCharsets.UTF_8);
+    }
+
+    private String captureStderr(Runnable action) {
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+        try {
+            action.run();
+        } finally {
+            System.setErr(originalErr);
         }
         return captured.toString(StandardCharsets.UTF_8);
     }
@@ -60,7 +76,8 @@ class CommandTest {
 
     private static List<String> expectedFeatures() {
         List<String> features = new ArrayList<>(
-                List.of("dpop", "dpop_nonce_challenge", "partial_decrypt", "http_range_source"));
+                List.of("dpop", "dpop_nonce_challenge", "partial_decrypt", "http_range_source",
+                        "session-key-rsa4096"));
         if (MLKEM_PROVIDER_ON_CLASSPATH) {
             features.add("session-key-mlkem");
         }
@@ -89,6 +106,12 @@ class CommandTest {
     void supports_session_key_mlkem_exits_0_only_with_mlkem_provider() {
         int code = new CommandLine(new Command()).execute("supports", "session-key-mlkem");
         assertThat(code).isEqualTo(MLKEM_PROVIDER_ON_CLASSPATH ? 0 : 1);
+    }
+
+    @Test
+    void supports_session_key_rsa4096_always_exits_0() {
+        int code = new CommandLine(new Command()).execute("supports", "session-key-rsa4096");
+        assertThat(code).isEqualTo(0);
     }
 
     @Test
@@ -152,7 +175,8 @@ class CommandTest {
 
         assertThat(code[0]).isEqualTo(0);
         String expected = "{\"dpop\":true,\"dpop_nonce_challenge\":true,"
-                + "\"partial_decrypt\":true,\"http_range_source\":true"
+                + "\"partial_decrypt\":true,\"http_range_source\":true,"
+                + "\"session-key-rsa4096\":true"
                 + (MLKEM_PROVIDER_ON_CLASSPATH ? ",\"session-key-mlkem\":true" : "")
                 + "}";
         assertThat(out.trim()).isEqualTo(expected);
@@ -202,6 +226,69 @@ class CommandTest {
             assertThat(Files.readString(target)).isEqualTo("plaintext");
             assertThat(source).doesNotExist();
         }
+    }
+
+    @Test
+    void decrypt_sessionEncryptionMechanism_parsesWithoutDeprecationWarning() {
+        for (String mechanism : List.of("rsa:3072", "rsa:4096")) {
+            int[] code = new int[1];
+            String stderr = captureStderr(() ->
+                    code[0] = new CommandLine(new Command())
+                            .execute("decrypt", "-f", "/dev/null", "--session-encryption-mechanism", mechanism));
+
+            // Option parses and validates cleanly, then reaches buildSDK() credential check.
+            assertThat(code[0]).isEqualTo(CommandLine.ExitCode.USAGE);
+            assertThat(stderr).contains("Missing required option: '--platform-endpoint=<platformEndpoint>'");
+            assertThat(stderr).doesNotContain("deprecated");
+        }
+    }
+
+    @Test
+    void decrypt_deprecatedRewrapKeyType_emitsWarningToStderr() {
+        int[] code = new int[1];
+        String stderr = captureStderr(() ->
+                code[0] = new CommandLine(new Command())
+                        .execute("decrypt", "-f", "/dev/null", "--rewrap-key-type", "rsa:2048"));
+
+        assertThat(code[0]).isEqualTo(CommandLine.ExitCode.USAGE);
+        assertThat(stderr).contains("Missing required option: '--platform-endpoint=<platformEndpoint>'");
+        assertThat(stderr).contains("--rewrap-key-type is deprecated").contains("--session-encryption-mechanism");
+    }
+
+    @Test
+    void decrypt_bothSessionEncryptionMechanismAndRewrapKeyType_failsWithUsageError() {
+        StringWriter cliErr = new StringWriter();
+        CommandLine cli = new CommandLine(new Command());
+        cli.setErr(new PrintWriter(cliErr));
+
+        int code = cli.execute("decrypt", "-f", "/dev/null",
+                "--session-encryption-mechanism", "rsa:4096",
+                "--rewrap-key-type", "rsa:2048");
+
+        assertThat(code).isEqualTo(CommandLine.ExitCode.USAGE);
+        assertThat(cliErr.toString())
+                .contains("Cannot specify both --session-encryption-mechanism and --rewrap-key-type");
+    }
+
+    @Test
+    void decrypt_unsupportedHybridMechanism_failsWithUsageError() {
+        StringWriter cliErr = new StringWriter();
+        CommandLine cli = new CommandLine(new Command());
+        cli.setErr(new PrintWriter(cliErr));
+
+        int code = cli.execute("decrypt", "-f", "/dev/null",
+                "--session-encryption-mechanism", "hpqt:xwing");
+
+        assertThat(code).isEqualTo(CommandLine.ExitCode.USAGE);
+        assertThat(cliErr.toString()).contains("Unsupported session encryption mechanism: hpqt:xwing");
+    }
+
+    @Test
+    void resolveSessionEncryptionMechanism_omittedReturnsEmpty() {
+        CommandLine cli = new CommandLine(new Command());
+        assertThat(Command.resolveSessionEncryptionMechanism(cli, Optional.empty(), Optional.empty())).isEmpty();
+        assertThat(Command.resolveSessionEncryptionMechanism(
+                cli, Optional.of(KeyType.MLKEM1024Key), Optional.empty())).isPresent();
     }
 
 }
