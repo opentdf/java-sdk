@@ -80,6 +80,7 @@ class CommandTest {
                         "session-key-rsa4096"));
         if (MLKEM_PROVIDER_ON_CLASSPATH) {
             features.add("session-key-mlkem");
+            features.add("session-encryption-mechanism-default-mlkem");
         }
         return features;
     }
@@ -105,6 +106,12 @@ class CommandTest {
     @Test
     void supports_session_key_mlkem_exits_0_only_with_mlkem_provider() {
         int code = new CommandLine(new Command()).execute("supports", "session-key-mlkem");
+        assertThat(code).isEqualTo(MLKEM_PROVIDER_ON_CLASSPATH ? 0 : 1);
+    }
+
+    @Test
+    void supports_session_encryption_mechanism_default_mlkem_exits_0_only_with_mlkem_provider() {
+        int code = new CommandLine(new Command()).execute("supports", "session-encryption-mechanism-default-mlkem");
         assertThat(code).isEqualTo(MLKEM_PROVIDER_ON_CLASSPATH ? 0 : 1);
     }
 
@@ -177,7 +184,9 @@ class CommandTest {
         String expected = "{\"dpop\":true,\"dpop_nonce_challenge\":true,"
                 + "\"partial_decrypt\":true,\"http_range_source\":true,"
                 + "\"session-key-rsa4096\":true"
-                + (MLKEM_PROVIDER_ON_CLASSPATH ? ",\"session-key-mlkem\":true" : "")
+                + (MLKEM_PROVIDER_ON_CLASSPATH
+                        ? ",\"session-key-mlkem\":true,\"session-encryption-mechanism-default-mlkem\":true"
+                        : "")
                 + "}";
         assertThat(out.trim()).isEqualTo(expected);
     }

@@ -1695,6 +1695,74 @@ public class TDFTest {
                 .loadTDF(new SeekableInMemoryByteChannel(archive), Config.newTDFReaderConfig());
     }
 
+    @Test
+    void loadTDFPassesNullForDefaultAndExplicitMechanismPerKao() throws Exception {
+        var recordedSessionTypes = new ArrayList<KeyType>();
+        SDK.KAS recordingKas = new SDK.KAS() {
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public Config.KASInfo getPublicKey(Config.KASInfo kasInfo) {
+                var copy = kas.getPublicKey(kasInfo);
+                copy.Algorithm = kasInfo.URL.endsWith("/kas1")
+                        ? KeyType.EC256Key.toString()
+                        : KeyType.RSA2048Key.toString();
+                return copy;
+            }
+
+            @Override
+            public byte[] unwrap(Manifest.KeyAccess keyAccess, String policy, KeyType sessionKeyType) {
+                recordedSessionTypes.add(sessionKeyType);
+                return kas.unwrap(keyAccess, policy, sessionKeyType);
+            }
+
+            @Override
+            public KASKeyCache getKeyCache() {
+                return new KASKeyCache();
+            }
+        };
+
+        var kas0 = new Config.KASInfo();
+        kas0.URL = "https://example.com/kas0";
+        var kas1 = new Config.KASInfo();
+        kas1.URL = "https://example.com/kas1";
+        kas1.Algorithm = KeyType.EC256Key.toString();
+
+        var tdfConfig = Config.newTDFConfig(
+                Config.withAutoconfigure(false),
+                Config.withKasInformation(kas0, kas1),
+                Config.withSplitPlan(
+                        new Autoconfigure.KeySplitStep(kas0.URL, "split-0"),
+                        new Autoconfigure.KeySplitStep(kas1.URL, "split-1")));
+
+        String plainText = "mixed kao split payload";
+        ByteArrayOutputStream tdfBytes = new ByteArrayOutputStream();
+        TDF tdf = new TDF(new FakeServicesBuilder()
+                .setKas(recordingKas)
+                .setKeyAccessServerRegistryService(kasRegistryService)
+                .build());
+        tdf.createTDF(new ByteArrayInputStream(plainText.getBytes(StandardCharsets.UTF_8)), tdfBytes, tdfConfig);
+
+        // 1. Default reader config passes null for every KAO so each KAS evaluates default/fallback independently.
+        recordedSessionTypes.clear();
+        ByteArrayOutputStream defaultOut = new ByteArrayOutputStream();
+        tdf.loadTDF(new SeekableInMemoryByteChannel(tdfBytes.toByteArray()),
+                Config.newTDFReaderConfig(), platformUrl).readPayload(defaultOut);
+        assertThat(defaultOut.toString(StandardCharsets.UTF_8)).isEqualTo(plainText);
+        assertThat(recordedSessionTypes).containsExactly(null, null);
+
+        // 2. Explicit mechanism override passes that exact KeyType for every KAO.
+        recordedSessionTypes.clear();
+        ByteArrayOutputStream explicitOut = new ByteArrayOutputStream();
+        tdf.loadTDF(new SeekableInMemoryByteChannel(tdfBytes.toByteArray()),
+                Config.newTDFReaderConfig(Config.withSessionEncryptionMechanism(KeyType.RSA4096Key)),
+                platformUrl).readPayload(explicitOut);
+        assertThat(explicitOut.toString(StandardCharsets.UTF_8)).isEqualTo(plainText);
+        assertThat(recordedSessionTypes).containsExactly(KeyType.RSA4096Key, KeyType.RSA4096Key);
+    }
+
     private static boolean isHexChar(byte b) {
         return (b >= 'a' && b <= 'f') || (b >= '0' && b <= '9');
     }
