@@ -86,7 +86,7 @@ class Command {
         // Always-on capabilities of this build. There is no "known but
         // unsupported" feature here: anything not in this list is simply unrecognized.
         private static final List<String> STATIC_FEATURES = List.of("dpop", "dpop_nonce_challenge",
-                "partial_decrypt", "http_range_source");
+                "partial_decrypt", "http_range_source", "session-key-rsa4096");
 
         // session-key-mlkem additionally requires a KemProvider that can generate
         // ML-KEM-768 and ML-KEM-1024 session keys (e.g. sdk-pqc-bc), which the
@@ -394,7 +394,9 @@ class Command {
             @Option(names = { "--offset" }, defaultValue = "0", description = "Plaintext byte offset to start decrypting from") long offset,
             @Option(names = { "--length" }, defaultValue = "-1", description = "Plaintext bytes to decrypt from --offset; negative decrypts to the end") long length,
             @Option(names = {
-                    "--rewrap-key-type" }, defaultValue = Option.NULL_VALUE, description = "Preferred rewrap algorithm, one of ${COMPLETION-CANDIDATES}") Optional<KeyType> rewrapKeyType,
+                    "--session-encryption-mechanism" }, defaultValue = Option.NULL_VALUE, description = "Session encryption mechanism for KAS rewrap (rsa:2048, rsa:3072, rsa:4096, ec:secp256r1, ec:secp384r1, ec:secp521r1, mlkem:768, mlkem:1024)") Optional<KeyType> sessionEncryptionMechanism,
+            @Option(names = {
+                    "--rewrap-key-type" }, defaultValue = Option.NULL_VALUE, hidden = true, description = "Deprecated: use --session-encryption-mechanism instead") Optional<KeyType> rewrapKeyType,
             @Option(names = {
                     "--with-assertion-verification-disabled" }, defaultValue = "false") boolean disableAssertionVerification,
             @Option(names = {
@@ -403,6 +405,8 @@ class Command {
             @Option(names = {
                     "--ignore-kas-allowlist" }, defaultValue = Option.NULL_VALUE) Optional<Boolean> ignoreAllowlist)
             throws Exception {
+        Optional<Consumer<Config.TDFReaderConfig>> sessionMechanismOpt = resolveSessionEncryptionMechanism(
+                spec.commandLine(), sessionEncryptionMechanism, rewrapKeyType);
         try (var sdk = buildSDK()) {
             var opts = new ArrayList<Consumer<Config.TDFReaderConfig>>();
             if (assertionVerification.isPresent()) {
@@ -444,7 +448,7 @@ class Command {
             if (disableAssertionVerification) {
                 opts.add(Config.withDisableAssertionVerification(true));
             }
-            rewrapKeyType.map(Config::WithSessionKeyType).ifPresent(opts::add);
+            sessionMechanismOpt.ifPresent(opts::add);
 
             ignoreAllowlist.ifPresent(aBoolean -> opts.add(Config.WithIgnoreKasAllowlist(aBoolean)));
             kasAllowlistStr.ifPresent(s -> opts.add(Config.WithKasAllowlist(s.split(","))));
@@ -457,6 +461,31 @@ class Command {
                 var reader = sdk.loadTDF(in, readerConfig);
                 writePlaintext(out -> reader.readPayload(out, offset, length), output);
             }
+        }
+    }
+
+    static Optional<Consumer<Config.TDFReaderConfig>> resolveSessionEncryptionMechanism(
+            CommandLine commandLine,
+            Optional<KeyType> sessionEncryptionMechanism,
+            Optional<KeyType> rewrapKeyType) {
+        if (sessionEncryptionMechanism.isPresent() && rewrapKeyType.isPresent()) {
+            throw new CommandLine.ParameterException(commandLine,
+                    "Cannot specify both --session-encryption-mechanism and --rewrap-key-type");
+        }
+        KeyType selected = null;
+        if (rewrapKeyType.isPresent()) {
+            System.err.println("Warning: --rewrap-key-type is deprecated; use --session-encryption-mechanism instead.");
+            selected = rewrapKeyType.get();
+        } else if (sessionEncryptionMechanism.isPresent()) {
+            selected = sessionEncryptionMechanism.get();
+        }
+        if (selected == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(Config.withSessionEncryptionMechanism(selected));
+        } catch (IllegalArgumentException e) {
+            throw new CommandLine.ParameterException(commandLine, e.getMessage(), e);
         }
     }
 
