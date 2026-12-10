@@ -221,7 +221,7 @@ public class TDFTest {
                         Config.newTDFReaderConfig(
                                 Config.withAssertionVerificationKeys(
                                         assertionVerificationKeys),
-                                Config.WithSessionEncryptionMechanism(KeyType.EC256Key))));
+                                Config.withSessionEncryptionMechanism(KeyType.EC256Key))));
 
         for (TDFConfigPair configPair : tdfConfigPairs) {
             String plainText = "this is extremely sensitive stuff!!!";

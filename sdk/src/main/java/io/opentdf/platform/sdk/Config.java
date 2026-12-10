@@ -163,8 +163,7 @@ public class Config {
      * @throws IllegalArgumentException if {@code keyType} is {@code null} or not a supported session
      *                                  encryption mechanism
      */
-    @SuppressWarnings("java:S100") // Matches existing With* option factories on Config.
-    public static Consumer<TDFReaderConfig> WithSessionEncryptionMechanism(KeyType keyType) {
+    public static Consumer<TDFReaderConfig> withSessionEncryptionMechanism(KeyType keyType) {
         if (keyType == null) {
             throw new IllegalArgumentException("Session encryption mechanism cannot be null");
         }
@@ -175,12 +174,12 @@ public class Config {
     }
 
     /**
-     * @deprecated Use {@link #WithSessionEncryptionMechanism(KeyType)} instead.
+     * @deprecated Use {@link #withSessionEncryptionMechanism(KeyType)} instead.
      */
     @SuppressWarnings({"java:S100", "java:S1133"}) // Retained for source and binary compatibility.
     @Deprecated(since = "0.21.0", forRemoval = false)
     public static Consumer<TDFReaderConfig> WithSessionKeyType(KeyType keyType) {
-        return WithSessionEncryptionMechanism(keyType);
+        return withSessionEncryptionMechanism(keyType);
     }
     public static Consumer<TDFReaderConfig> WithKasAllowlist(String... kasAllowlist) {
         return (TDFReaderConfig config) -> config.kasAllowlist = Arrays

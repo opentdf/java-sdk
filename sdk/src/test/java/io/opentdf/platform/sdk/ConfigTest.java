@@ -93,13 +93,13 @@ class ConfigTest {
     })
     void withSessionEncryptionMechanism_shouldAcceptSupportedMechanisms(KeyType mechanism) {
         Config.TDFReaderConfig config = Config.newTDFReaderConfig(
-                Config.WithSessionEncryptionMechanism(mechanism));
+                Config.withSessionEncryptionMechanism(mechanism));
         assertThat(config.sessionKeyType).isEqualTo(mechanism);
     }
 
     @Test
     void withSessionEncryptionMechanism_shouldRejectNull() {
-        assertThatThrownBy(() -> Config.WithSessionEncryptionMechanism(null))
+        assertThatThrownBy(() -> Config.withSessionEncryptionMechanism(null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("cannot be null");
     }
@@ -109,7 +109,7 @@ class ConfigTest {
             "HybridXWingKey", "HybridSecp256r1MLKEM768Key", "HybridSecp384r1MLKEM1024Key"
     })
     void withSessionEncryptionMechanism_shouldRejectUnsupportedMechanisms(KeyType mechanism) {
-        assertThatThrownBy(() -> Config.WithSessionEncryptionMechanism(mechanism))
+        assertThatThrownBy(() -> Config.withSessionEncryptionMechanism(mechanism))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unsupported session encryption mechanism");
     }
