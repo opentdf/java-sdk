@@ -34,7 +34,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import static io.opentdf.platform.sdk.TDF.GLOBAL_KEY_SALT;
@@ -51,13 +51,12 @@ class KASClient implements SDK.KAS {
     private final boolean usePlaintext;
     private final JWSSigner signer;
     // RSA session keypairs cached lazily per key size (2048, 3072, or 4096) and reused
-    // across rewrap calls. Each entry publishes both halves together inside an
+    // across rewrap calls. Each slot publishes both halves together inside an
     // immutable RsaSessionKey so no thread can see a private key without its
     // matching public PEM.
-    private final ConcurrentHashMap<Integer, RsaSessionKey> rsaSessionKeys = new ConcurrentHashMap<>();
-    private final Object rsa2048SessionKeyLock = new Object();
-    private final Object rsa3072SessionKeyLock = new Object();
-    private final Object rsa4096SessionKeyLock = new Object();
+    private final RsaSessionKeySlot rsa2048SessionKey = new RsaSessionKeySlot(KeyType.RSA2048Key.getRsaKeySize());
+    private final RsaSessionKeySlot rsa3072SessionKey = new RsaSessionKeySlot(KeyType.RSA3072Key.getRsaKeySize());
+    private final RsaSessionKeySlot rsa4096SessionKey = new RsaSessionKeySlot(KeyType.RSA4096Key.getRsaKeySize());
     private KASKeyCache kasKeyCache;
 
     private static final Logger log = LoggerFactory.getLogger(KASClient.class);
@@ -164,65 +163,70 @@ class KASClient implements SDK.KAS {
         }
     }
 
-    private RsaSessionKey getOrCreateRsaSessionKey(int keySize) {
-        RsaSessionKey key = rsaSessionKeys.get(keySize);
-        if (key != null) {
-            return key;
+    /** Thread-safe lazy holder for a single RSA session key size. */
+    private static final class RsaSessionKeySlot {
+        private final int keySize;
+        private final AtomicReference<RsaSessionKey> key = new AtomicReference<>();
+        private final Object lock = new Object();
+
+        RsaSessionKeySlot(int keySize) {
+            this.keySize = keySize;
         }
 
-        synchronized (rsaSessionKeyLock(keySize)) {
-            key = rsaSessionKeys.get(keySize);
-            if (key == null) {
-                var encryptionKeypair = CryptoUtils.generateRSAKeypair(keySize);
-                key = new RsaSessionKey(
-                        new AsymDecryption(encryptionKeypair.getPrivate()),
-                        CryptoUtils.getRSAPublicKeyPEM(encryptionKeypair.getPublic()));
-                rsaSessionKeys.put(keySize, key);
+        RsaSessionKey getOrCreate() {
+            RsaSessionKey current = key.get();
+            if (current == null) {
+                synchronized (lock) {
+                    current = key.get();
+                    if (current == null) {
+                        var encryptionKeypair = CryptoUtils.generateRSAKeypair(keySize);
+                        current = new RsaSessionKey(
+                                new AsymDecryption(encryptionKeypair.getPrivate()),
+                                CryptoUtils.getRSAPublicKeyPEM(encryptionKeypair.getPublic()));
+                        key.set(current);
+                    }
+                }
             }
-            return key;
+            return current;
         }
     }
 
-    private Object rsaSessionKeyLock(int keySize) {
-        switch (keySize) {
-            case 2048:
-                return rsa2048SessionKeyLock;
-            case 3072:
-                return rsa3072SessionKeyLock;
-            case 4096:
-                return rsa4096SessionKeyLock;
-            default:
-                throw new IllegalArgumentException("Unsupported RSA session key size: " + keySize);
-        }
-    }
-
-    private static void validateSessionEncryptionMechanism(KeyType sessionKeyType) {
-        if (!KeyType.isSupportedSessionEncryptionMechanism(sessionKeyType)) {
-            throw new SDKException("Unsupported session encryption mechanism: " + sessionKeyType);
-        }
+    private static SessionKeyMaterial rsaSessionKeyMaterial(RsaSessionKeySlot slot) {
+        RsaSessionKey rsaKey = slot.getOrCreate();
+        return new SessionKeyMaterial(rsaKey.publicKeyPem, null, null, rsaKey.decryptor);
     }
 
     private SessionKeyMaterial generateSessionKeyMaterial(KeyType sessionKeyType) {
-        validateSessionEncryptionMechanism(sessionKeyType);
-        if (sessionKeyType.isEc()) {
-            var curve = sessionKeyType.getECCurve();
-            ECKeyPair ecKeyPair = new ECKeyPair(curve);
-            return new SessionKeyMaterial(ecKeyPair.publicKeyInPEMFormat(), ecKeyPair, null, null);
+        if (sessionKeyType == null) {
+            throw new SDKException("Unsupported session encryption mechanism: null");
         }
-        if (sessionKeyType.isMLKEM()) {
-            KemProvider.KemSessionKey kemSessionKey;
-            try {
-                kemSessionKey = KemProviders.get(sessionKeyType).generateSessionKey(sessionKeyType);
-            } catch (UnsupportedOperationException e) {
-                throw new SDKException("cannot generate a " + sessionKeyType + " rewrap session key", e);
+        switch (sessionKeyType) {
+            case EC256Key:
+            case EC384Key:
+            case EC521Key: {
+                var curve = sessionKeyType.getECCurve();
+                ECKeyPair ecKeyPair = new ECKeyPair(curve);
+                return new SessionKeyMaterial(ecKeyPair.publicKeyInPEMFormat(), ecKeyPair, null, null);
             }
-            return new SessionKeyMaterial(kemSessionKey.publicKeyPEM(), null, kemSessionKey, null);
+            case MLKEM768Key:
+            case MLKEM1024Key: {
+                KemProvider.KemSessionKey kemSessionKey;
+                try {
+                    kemSessionKey = KemProviders.get(sessionKeyType).generateSessionKey(sessionKeyType);
+                } catch (UnsupportedOperationException e) {
+                    throw new SDKException("cannot generate a " + sessionKeyType + " rewrap session key", e);
+                }
+                return new SessionKeyMaterial(kemSessionKey.publicKeyPEM(), null, kemSessionKey, null);
+            }
+            case RSA2048Key:
+                return rsaSessionKeyMaterial(rsa2048SessionKey);
+            case RSA3072Key:
+                return rsaSessionKeyMaterial(rsa3072SessionKey);
+            case RSA4096Key:
+                return rsaSessionKeyMaterial(rsa4096SessionKey);
+            default:
+                throw new SDKException("Unsupported session encryption mechanism: " + sessionKeyType);
         }
-        if (sessionKeyType.isRsa()) {
-            RsaSessionKey rsaKey = getOrCreateRsaSessionKey(sessionKeyType.getRsaKeySize());
-            return new SessionKeyMaterial(rsaKey.publicKeyPem, null, null, rsaKey.decryptor);
-        }
-        throw new SDKException("Unsupported session encryption mechanism: " + sessionKeyType);
     }
 
     private byte[] unwrapResponseKey(

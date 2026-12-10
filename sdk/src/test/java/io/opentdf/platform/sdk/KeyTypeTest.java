@@ -92,9 +92,24 @@ class KeyTypeTest {
         assertTrue(KeyType.RSA3072Key.isRsa());
         assertEquals(3072, KeyType.RSA3072Key.getRsaKeySize());
         assertTrue(KeyType.isSupportedSessionEncryptionMechanism(KeyType.RSA3072Key));
+        assertFalse(KeyType.isSupportedSessionEncryptionMechanism(null));
         assertFalse(KeyType.RSA3072Key.isEc());
         assertThrows(IllegalStateException.class, KeyType.RSA3072Key::getECCurve);
         var failure = assertThrows(IllegalArgumentException.class, KeyType.RSA3072Key::getAlgorithm);
         assertEquals("No policy algorithm for key type: rsa:3072", failure.getMessage());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"RSA2048Key, 2048", "RSA3072Key, 3072", "RSA4096Key, 4096"})
+    void testRsaKeySize(KeyType keyType, int expectedKeySize) {
+        assertTrue(keyType.isRsa());
+        assertEquals(expectedKeySize, keyType.getRsaKeySize());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = KeyType.class, names = {"EC256Key", "MLKEM1024Key", "HybridXWingKey"})
+    void testNonRsaKeyHasNoRsaKeySize(KeyType keyType) {
+        assertFalse(keyType.isRsa());
+        assertThrows(IllegalStateException.class, keyType::getRsaKeySize);
     }
 }
