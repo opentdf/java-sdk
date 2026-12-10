@@ -11,7 +11,6 @@ import static io.opentdf.platform.sdk.ECCurve.SECP521R1;
 
 public enum KeyType {
     RSA2048Key("rsa:2048", Algorithm.ALGORITHM_RSA_2048),
-    @SuppressWarnings("java:S115") // Matches PascalCase KeyType enum naming.
     RSA3072Key("rsa:3072", null),
     RSA4096Key("rsa:4096", Algorithm.ALGORITHM_RSA_4096),
     EC256Key("ec:secp256r1", Algorithm.ALGORITHM_EC_P256, SECP256R1),
