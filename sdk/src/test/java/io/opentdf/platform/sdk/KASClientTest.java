@@ -1,5 +1,7 @@
 package io.opentdf.platform.sdk;
 
+import com.connectrpc.Code;
+import com.connectrpc.ConnectException;
 import com.connectrpc.ProtocolClientConfig;
 import com.connectrpc.extensions.GoogleJavaProtobufStrategy;
 import com.connectrpc.impl.ProtocolClient;
@@ -18,6 +20,7 @@ import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jwt.SignedJWT;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.opentdf.platform.kas.AccessServiceGrpc;
 import io.opentdf.platform.kas.PublicKeyRequest;
@@ -29,7 +32,6 @@ import okhttp3.Protocol;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.NullSource;
 
 import java.io.IOException;
 import java.security.KeyFactory;
@@ -502,7 +504,6 @@ public class KASClientTest {
     }
 
     @ParameterizedTest
-    @NullSource
     @EnumSource(value = KeyType.class, names = {
             "HybridXWingKey", "HybridSecp256r1MLKEM768Key", "HybridSecp384r1MLKEM1024Key"
     })
@@ -517,6 +518,121 @@ public class KASClientTest {
                     () -> kas.unwrap(keyAccess, "the policy", unsupported));
             assertThat(thrown.getMessage()).contains("Unsupported session encryption mechanism: " + unsupported);
         }
+    }
+
+    @Test
+    void testOmittedDefaultFallsBackDirectlyToRsa4096WhenNoKemProviderOnClasspath() throws Exception {
+        // Core sdk test classpath has no KemProvider (same shape as fips profile).
+        // Omitting sessionKeyType (null) must fall back directly to RSA-4096 in a single request.
+        var dpopKeypair = CryptoUtils.generateRSAKeypair();
+        var dpopKey = new RSAKey.Builder((RSAPublicKey) dpopKeypair.getPublic()).privateKey(dpopKeypair.getPrivate())
+                .build();
+        var serverKeypair = CryptoUtils.generateRSAKeypair();
+        List<String> receivedClientKeys = Collections.synchronizedList(new ArrayList<>());
+
+        AccessServiceGrpc.AccessServiceImplBase accessService = new AccessServiceGrpc.AccessServiceImplBase() {
+            @Override
+            public void rewrap(RewrapRequest request, StreamObserver<RewrapResponse> responseObserver) {
+                try {
+                    var requestBodyJson = SignedJWT.parse(request.getSignedRequestToken())
+                            .getJWTClaimsSet().getStringClaim("requestBody");
+                    var req = new Gson().fromJson(requestBodyJson, KASClient.RewrapRequestBody.class);
+                    receivedClientKeys.add(req.clientPublicKey);
+                    var dek = new AsymDecryption(serverKeypair.getPrivate())
+                            .decrypt(Base64.getDecoder().decode(req.keyAccess.wrappedKey));
+                    var rewrapped = new AsymEncryption(req.clientPublicKey).encrypt(dek);
+                    responseObserver.onNext(
+                            RewrapResponse.newBuilder().setEntityWrappedKey(ByteString.copyFrom(rewrapped)).build());
+                    responseObserver.onCompleted();
+                } catch (Exception e) {
+                    responseObserver.onError(e);
+                }
+            }
+        };
+
+        Server rewrapServer = startServer(accessService);
+        try (var kas = new KASClient(httpClient, aclientFactory, new DefaultSrtSigner(dpopKey), true)) {
+            Manifest.KeyAccess keyAccess = new Manifest.KeyAccess();
+            keyAccess.url = "http://localhost:" + rewrapServer.getPort();
+            byte[] plaintextKey = new byte[32];
+            new Random().nextBytes(plaintextKey);
+            keyAccess.wrappedKey = Base64.getEncoder().encodeToString(
+                    new AsymEncryption(serverKeypair.getPublic()).encrypt(plaintextKey));
+
+            byte[] unwrapped = kas.unwrap(keyAccess, "the policy", null);
+            assertThat(unwrapped).containsExactly(plaintextKey);
+        } finally {
+            rewrapServer.shutdownNow();
+        }
+
+        assertThat(receivedClientKeys).hasSize(1);
+        assertThat(parseRsaPublicKey(receivedClientKeys.get(0)).getModulus().bitLength()).isEqualTo(4096);
+    }
+
+    @Test
+    void testExplicitMlkem1024WithoutProviderStillFails() {
+        var dpopKeypair = CryptoUtils.generateRSAKeypair();
+        var dpopKey = new RSAKey.Builder((RSAPublicKey) dpopKeypair.getPublic()).privateKey(dpopKeypair.getPrivate())
+                .build();
+        try (var kas = new KASClient(httpClient, aclientFactory, new DefaultSrtSigner(dpopKey), true)) {
+            Manifest.KeyAccess keyAccess = new Manifest.KeyAccess();
+            keyAccess.url = "http://localhost:1";
+            var thrown = assertThrows(SDKException.class,
+                    () -> kas.unwrap(keyAccess, "the policy", KeyType.MLKEM1024Key));
+            assertThat(thrown.getMessage()).contains("sdk-pqc-bc");
+        }
+    }
+
+    @Test
+    void testInvalidArgumentThrowsKasBadRequestException() throws Exception {
+        var dpopKeypair = CryptoUtils.generateRSAKeypair();
+        var dpopKey = new RSAKey.Builder((RSAPublicKey) dpopKeypair.getPublic()).privateKey(dpopKeypair.getPrivate())
+                .build();
+        AccessServiceGrpc.AccessServiceImplBase accessService = new AccessServiceGrpc.AccessServiceImplBase() {
+            @Override
+            public void rewrap(RewrapRequest request, StreamObserver<RewrapResponse> responseObserver) {
+                responseObserver.onError(Status.INVALID_ARGUMENT
+                        .withDescription("bad request")
+                        .asRuntimeException());
+            }
+        };
+
+        Server rewrapServer = startServer(accessService);
+        try (var kas = new KASClient(httpClient, aclientFactory, new DefaultSrtSigner(dpopKey), true)) {
+            Manifest.KeyAccess keyAccess = new Manifest.KeyAccess();
+            keyAccess.url = "http://localhost:" + rewrapServer.getPort();
+            keyAccess.wrappedKey = "unused";
+            assertThrows(SDK.KasBadRequestException.class,
+                    () -> kas.unwrap(keyAccess, "the policy", KeyType.RSA2048Key));
+        } finally {
+            rewrapServer.shutdownNow();
+        }
+    }
+
+    @Test
+    void testIsClientPublicKeyRejectionClassification() {
+        assertThat(KASClient.isClientPublicKeyRejection(
+                new ConnectException(Code.INVALID_ARGUMENT, "clientPublicKey parse failure", null, Collections.emptyMap())))
+                .isTrue();
+        assertThat(KASClient.isClientPublicKeyRejection(
+                new ConnectException(Code.INVALID_ARGUMENT, "clientPublicKey unsupported type", null, Collections.emptyMap())))
+                .isTrue();
+        assertThat(KASClient.isClientPublicKeyRejection(
+                new ConnectException(Code.INVALID_ARGUMENT, "invalid client public key", null, Collections.emptyMap())))
+                .isTrue();
+        assertThat(KASClient.isClientPublicKeyRejection(
+                new ConnectException(Code.INVALID_ARGUMENT, "bad request", null, Collections.emptyMap())))
+                .isFalse();
+        assertThat(KASClient.isClientPublicKeyRejection(
+                new ConnectException(Code.PERMISSION_DENIED, "clientPublicKey parse failure", null, Collections.emptyMap())))
+                .isFalse();
+        assertThat(KASClient.isClientPublicKeyRejection(
+                new ConnectException(Code.UNAUTHENTICATED, "clientPublicKey parse failure", null, Collections.emptyMap())))
+                .isFalse();
+        assertThat(KASClient.isClientPublicKeyRejection(
+                new ConnectException(Code.INTERNAL_ERROR, "clientPublicKey parse failure", null, Collections.emptyMap())))
+                .isFalse();
+        assertThat(KASClient.isClientPublicKeyRejection(null)).isFalse();
     }
 
     private static RSAPublicKey parseRsaPublicKey(String pem) throws Exception {
