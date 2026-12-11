@@ -120,7 +120,8 @@ class DPoPModeTest {
 
     @Test
     void wellKnownDpopBlockOnly() {
-        wellKnown.put(WELL_KNOWN_CONFIGURATION_PROCEDURE, json("{\"configuration\":{\"dpop\":{\"rfc9449\":true}}}"));
+        wellKnown.put(WELL_KNOWN_CONFIGURATION_PROCEDURE,
+                json("{\"configuration\":{\"auth\":{\"dpop\":{\"rfc9449\":true}}}}"));
         assertThat(autoResolver().modeFor(rpcUrl())).isEqualTo(DPoPMode.RFC9449);
         assertThat(discoveredPaths()).containsExactly(WELL_KNOWN_CONFIGURATION_PROCEDURE);
     }
@@ -128,18 +129,19 @@ class DPoPModeTest {
     @Test
     void wellKnownDpopBlockOverridesTopLevelAlgs() {
         wellKnown.put(WELL_KNOWN_CONFIGURATION_PROCEDURE,
-                json("{\"configuration\":{\"dpop\":{\"rfc9449\":false}," + ALGS + "}}"));
+                json("{\"configuration\":{\"auth\":{\"dpop\":{\"rfc9449\":false}}," + ALGS + "}}"));
         assertThat(autoResolver().modeFor(rpcUrl())).isEqualTo(DPoPMode.LEGACY);
     }
 
     @Test
     void dpopBlockWithoutABooleanFallsBackToAlgs() {
         wellKnown.put(WELL_KNOWN_CONFIGURATION_PROCEDURE,
-                json("{\"configuration\":{\"dpop\":{\"rfc9449\":\"yes\"}," + ALGS + "}}"));
+                json("{\"configuration\":{\"auth\":{\"dpop\":{\"rfc9449\":\"yes\"}}," + ALGS + "}}"));
         assertThat(autoResolver().modeFor(rpcUrl())).isEqualTo(DPoPMode.RFC9449);
 
         Struct noBool = Struct.newBuilder()
-                .putFields("dpop", Value.newBuilder().setStructValue(Struct.getDefaultInstance()).build())
+                .putFields("auth", Value.newBuilder().setStructValue(Struct.newBuilder()
+                        .putFields("dpop", Value.newBuilder().setStructValue(Struct.getDefaultInstance()).build())).build())
                 .putFields("dpop_signing_alg_values_supported", Value.newBuilder().setListValue(
                         ListValue.newBuilder().addValues(Value.newBuilder().setStringValue("ES256"))).build())
                 .build();
@@ -148,7 +150,8 @@ class DPoPModeTest {
 
     @Test
     void declinedInWellKnownStillHonorsProtectedResourceMetadata() {
-        wellKnown.put(WELL_KNOWN_CONFIGURATION_PROCEDURE, json("{\"configuration\":{\"dpop\":{\"rfc9449\":false}}}"));
+        wellKnown.put(WELL_KNOWN_CONFIGURATION_PROCEDURE,
+                json("{\"configuration\":{\"auth\":{\"dpop\":{\"rfc9449\":false}}}}"));
         wellKnown.put(PROTECTED_RESOURCE_PATH, json("{" + ALGS + "}"));
         assertThat(autoResolver().modeFor(rpcUrl())).isEqualTo(DPoPMode.RFC9449);
     }
@@ -442,8 +445,9 @@ class DPoPModeTest {
                 Value.newBuilder().setListValue(ListValue.newBuilder()
                         .addValues(Value.newBuilder().setStringValue("ES256"))).build()).build();
         Struct declined = Struct.newBuilder()
-                .putFields("dpop", Value.newBuilder().setStructValue(Struct.newBuilder()
-                        .putFields("rfc9449", Value.newBuilder().setBoolValue(false).build())).build())
+                .putFields("auth", Value.newBuilder().setStructValue(Struct.newBuilder()
+                        .putFields("dpop", Value.newBuilder().setStructValue(Struct.newBuilder()
+                                .putFields("rfc9449", Value.newBuilder().setBoolValue(false).build())).build())).build())
                 .putAllFields(algs.getFieldsMap())
                 .build();
         assertThat(DPoPModeResolver.advertisesRfc9449(algs)).isTrue();

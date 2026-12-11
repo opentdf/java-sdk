@@ -9,7 +9,7 @@ package io.opentdf.platform.sdk;
 public enum DPoPMode {
     /**
      * Discover the style per server origin from what the server advertises: the
-     * {@code dpop} block or {@code dpop_signing_alg_values_supported} in the opentdf well-known
+     * {@code auth.dpop} block or {@code dpop_signing_alg_values_supported} in the opentdf well-known
      * configuration ({@code WellKnownService/GetWellKnownConfiguration}), then RFC 9728
      * {@code /.well-known/oauth-protected-resource}. Servers that advertise neither get
      * {@link #LEGACY}. A discovery that gets no usable answer (a network error, timeout, redirect,

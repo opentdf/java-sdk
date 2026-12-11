@@ -131,18 +131,21 @@ class DPoPModeResolver {
     }
 
     /**
-     * Whether an opentdf well-known configuration advertises RFC 9449. A {@code dpop} block with a
-     * boolean {@code rfc9449} decides the answer; otherwise a non-empty
+     * Whether an opentdf well-known configuration advertises RFC 9449. An {@code auth.dpop} block
+     * with a boolean {@code rfc9449} decides the answer; otherwise a non-empty
      * {@code dpop_signing_alg_values_supported} means support, since every release that publishes
      * it (service v0.18.0+) accepts a full-URL htu. A false result does not rule out support
      * advertised through RFC 9728 metadata.
      */
     static boolean advertisesRfc9449(JsonObject config) {
-        JsonElement dpop = config.get("dpop");
-        if (dpop != null && dpop.isJsonObject()) {
-            JsonElement rfc9449 = dpop.getAsJsonObject().get("rfc9449");
-            if (rfc9449 != null && rfc9449.isJsonPrimitive() && rfc9449.getAsJsonPrimitive().isBoolean()) {
-                return rfc9449.getAsBoolean();
+        JsonElement auth = config.get("auth");
+        if (auth != null && auth.isJsonObject()) {
+            JsonElement dpop = auth.getAsJsonObject().get("dpop");
+            if (dpop != null && dpop.isJsonObject()) {
+                JsonElement rfc9449 = dpop.getAsJsonObject().get("rfc9449");
+                if (rfc9449 != null && rfc9449.isJsonPrimitive() && rfc9449.getAsJsonPrimitive().isBoolean()) {
+                    return rfc9449.getAsBoolean();
+                }
             }
         }
         return hasNonEmptyArray(config, DPOP_ALGS_KEY);
@@ -150,11 +153,14 @@ class DPoPModeResolver {
 
     /** As {@link #advertisesRfc9449(JsonObject)}, for the configuration the SDK bootstraps from. */
     static boolean advertisesRfc9449(Struct config) {
-        Value dpop = config.getFieldsOrDefault("dpop", null);
-        if (dpop != null && dpop.hasStructValue()) {
-            Value rfc9449 = dpop.getStructValue().getFieldsOrDefault("rfc9449", null);
-            if (rfc9449 != null && rfc9449.hasBoolValue()) {
-                return rfc9449.getBoolValue();
+        Value auth = config.getFieldsOrDefault("auth", null);
+        if (auth != null && auth.hasStructValue()) {
+            Value dpop = auth.getStructValue().getFieldsOrDefault("dpop", null);
+            if (dpop != null && dpop.hasStructValue()) {
+                Value rfc9449 = dpop.getStructValue().getFieldsOrDefault("rfc9449", null);
+                if (rfc9449 != null && rfc9449.hasBoolValue()) {
+                    return rfc9449.getBoolValue();
+                }
             }
         }
         Value algs = config.getFieldsOrDefault(DPOP_ALGS_KEY, null);
