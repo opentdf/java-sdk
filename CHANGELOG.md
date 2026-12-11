@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.20.1](https://github.com/opentdf/java-sdk/compare/v0.20.0...v0.20.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **sdk:** DSPX-1561 verify assertion bindings only with the selected key ([#434](https://github.com/opentdf/java-sdk/issues/434)) ([3a40338](https://github.com/opentdf/java-sdk/commit/3a4033843f50fdfc121f7a22348fd11ba61e19df))
+* **sdk:** GAT-2345 Inconsistent key is used for TDF wrapping in base key usage scenario ([#444](https://github.com/opentdf/java-sdk/issues/444)) ([583e501](https://github.com/opentdf/java-sdk/commit/583e501cf807cadf0e92fc4d05fa98809fb6d3fb))
+
 ## [0.20.0](https://github.com/opentdf/java-sdk/compare/v0.19.1...v0.20.0) (2026-11-12)
 
 
