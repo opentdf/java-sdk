@@ -171,3 +171,30 @@ mvn versions:set -DnewVersion=1.2.3-SNAPSHOT
 
 Releases are from tags created by the GitHub release process.
 Enter 'Release Please' to trigger the release process.
+
+### Verify a published release
+
+Check the `release` job in the original workflow attempt before retrying a
+release. The separate `release-please` job manages release PRs on branch pushes;
+it does not publish Maven artifacts.
+
+To retry downloading a release from Maven Central with a fresh local cache:
+
+```shell
+mvn --batch-mode -U -Dmaven.repo.local=/tmp/opentdf-java-release-check \
+  org.apache.maven.plugins:maven-dependency-plugin:3.6.1:get \
+  -Dartifact=io.opentdf.platform:sdk:0.20.1 \
+  -DremoteRepositories=central::default::https://repo.maven.apache.org/maven2
+```
+
+Replace the version and use an empty cache directory for each verification.
+If Maven reports a 401 from `maven.pkg.github.com`, check your project's
+repositories and Maven settings: that error is from GitHub Packages, which
+requires authentication, rather than Maven Central. A configured mirror may
+also redirect requests away from Central.
+
+Do not rerun a successful publish to repair a failed release-automation job.
+Republishing an existing version to GitHub Packages can return 409 Conflict
+and prevent the later Maven Central steps from running. If the original
+attempt reports that the Central deployment was successfully published,
+verify availability before taking any publishing recovery action.
