@@ -154,8 +154,32 @@ public class Config {
         return (TDFReaderConfig config) -> config.disableAssertionVerification = disable;
     }
 
-    public static Consumer<TDFReaderConfig> WithSessionKeyType(KeyType keyType) {
+    /**
+     * Explicitly selects the session encryption mechanism used when requesting a key rewrap from KAS.
+     *
+     * @param keyType a supported session encryption mechanism ({@code rsa:2048}, {@code rsa:3072},
+     *                {@code rsa:4096}, {@code ec:secp256r1}, {@code ec:secp384r1},
+     *                {@code ec:secp521r1}, {@code mlkem:768}, or {@code mlkem:1024})
+     * @throws IllegalArgumentException if {@code keyType} is {@code null} or not a supported session
+     *                                  encryption mechanism
+     */
+    public static Consumer<TDFReaderConfig> withSessionEncryptionMechanism(KeyType keyType) {
+        if (keyType == null) {
+            throw new IllegalArgumentException("Session encryption mechanism cannot be null");
+        }
+        if (!KeyType.isSupportedSessionEncryptionMechanism(keyType)) {
+            throw new IllegalArgumentException("Unsupported session encryption mechanism: " + keyType);
+        }
         return (TDFReaderConfig config) -> config.sessionKeyType = keyType;
+    }
+
+    /**
+     * @deprecated Use {@link #withSessionEncryptionMechanism(KeyType)} instead.
+     */
+    @SuppressWarnings({"java:S100", "java:S1133"}) // Retained for source and binary compatibility.
+    @Deprecated(since = "0.21.0", forRemoval = false)
+    public static Consumer<TDFReaderConfig> WithSessionKeyType(KeyType keyType) {
+        return withSessionEncryptionMechanism(keyType);
     }
     public static Consumer<TDFReaderConfig> WithKasAllowlist(String... kasAllowlist) {
         return (TDFReaderConfig config) -> config.kasAllowlist = Arrays
