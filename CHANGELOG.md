@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.2](https://github.com/opentdf/java-sdk/compare/v0.20.1...v0.20.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **ci:** skip release-please on release events ([#452](https://github.com/opentdf/java-sdk/issues/452)) ([b2b1390](https://github.com/opentdf/java-sdk/commit/b2b13908b04b4ebbd94eba1597190b2b5c2396dd))
+
 ## [0.20.1](https://github.com/opentdf/java-sdk/compare/v0.20.0...v0.20.1) (2026-12-07)
 
 
