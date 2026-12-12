@@ -180,8 +180,14 @@ jobs:
     uses: opentdf/tests/.github/workflows/xtest.yml@main
     with:
       focus-sdk: java
-      java-ref: ${{ github.ref }} latest
-      platform-ref: main latest
+      platform-ref: main latest lts
+      # In the merge queue `github.ref` is refs/heads/gh-readonly-queue/main/pr-N-<sha>;
+      # pass head_sha so xtest resolves it to a flat `mq-main-N` tag instead of a branch
+      # path containing slashes. On post-merge pushes to main, also include lts and latest
+      # peer SDKs.
+      java-ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main latest lts' || format('{0} main latest', github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.ref) }}
+      otdfctl-ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main latest' || 'main' }}
+      js-ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main latest' || 'main' }}
 
   ci:
     needs:
