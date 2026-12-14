@@ -73,6 +73,16 @@ public class SDK implements AutoCloseable {
      * This interface extends AutoCloseable to allow for resource management during close operations.
      */
     public interface KAS extends AutoCloseable {
+        /**
+         * Fetches a public key directly from a Key Access Service.
+         *
+         * @param kasInfo the KAS address and key lookup parameters
+         * @return the KAS information with the resolved public key
+         * @deprecated Use the policy Attributes service's {@code GetKeyMappingsByFqns} RPC for keys
+         *             mapped to attribute value FQNs, or {@link SDK#getBaseKey()} to read the platform's
+         *             {@code base_key} from {@code .well-known} configuration.
+         */
+        @Deprecated
         Config.KASInfo getPublicKey(Config.KASInfo kasInfo);
 
         byte[] unwrap(Manifest.KeyAccess keyAccess, String policy,

@@ -78,7 +78,15 @@ class KASClient implements SDK.KAS {
         this.kasKeyCache = new KASKeyCache();
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * @deprecated Use the policy Attributes service's {@code GetKeyMappingsByFqns} RPC for keys
+     *             mapped to attribute value FQNs, or {@link SDK#getBaseKey()} to read the platform's
+     *             {@code base_key} from {@code .well-known} configuration.
+     */
     @Override
+    @Deprecated
     public Config.KASInfo getPublicKey(Config.KASInfo kasInfo) {
         Config.KASInfo cachedValue = this.kasKeyCache.get(kasInfo.URL, kasInfo.Algorithm, kasInfo.KID);
         if (cachedValue != null) {
