@@ -11,6 +11,7 @@ import static io.opentdf.platform.sdk.ECCurve.SECP521R1;
 
 public enum KeyType {
     RSA2048Key("rsa:2048", Algorithm.ALGORITHM_RSA_2048),
+    RSA3072Key("rsa:3072", null),
     RSA4096Key("rsa:4096", Algorithm.ALGORITHM_RSA_4096),
     EC256Key("ec:secp256r1", Algorithm.ALGORITHM_EC_P256, SECP256R1),
     EC384Key("ec:secp384r1", Algorithm.ALGORITHM_EC_P384, SECP384R1),
@@ -60,9 +61,17 @@ public enum KeyType {
         this(keyType, algorithm, null);
     }
 
-    /** Returns the policy algorithm represented by this key type. */
+    /**
+     * Returns the policy algorithm represented by this key type.
+     *
+     * @throws IllegalArgumentException if this key type has no corresponding policy algorithm
+     *                                  (for example, {@link #RSA3072Key})
+     */
     @Nonnull
     public Algorithm getAlgorithm() {
+        if (algorithm == null) {
+            throw new IllegalArgumentException("No policy algorithm for key type: " + keyType);
+        }
         return algorithm;
     }
 
@@ -136,6 +145,42 @@ public enum KeyType {
                 throw new IllegalArgumentException(
                         "Unsupported KAS public-key algorithm: " + algorithm
                         + ". See KeyType.java for currently-supported algorithms.");
+        }
+    }
+
+    public boolean isRsa() {
+        return this == RSA2048Key || this == RSA3072Key || this == RSA4096Key;
+    }
+
+    int getRsaKeySize() {
+        switch (this) {
+            case RSA2048Key:
+                return 2048;
+            case RSA3072Key:
+                return 3072;
+            case RSA4096Key:
+                return 4096;
+            default:
+                throw new IllegalStateException("This key type does not have an RSA key size: " + keyType);
+        }
+    }
+
+    static boolean isSupportedSessionEncryptionMechanism(KeyType keyType) {
+        if (keyType == null) {
+            return false;
+        }
+        switch (keyType) {
+            case RSA2048Key:
+            case RSA3072Key:
+            case RSA4096Key:
+            case EC256Key:
+            case EC384Key:
+            case EC521Key:
+            case MLKEM768Key:
+            case MLKEM1024Key:
+                return true;
+            default:
+                return false;
         }
     }
 

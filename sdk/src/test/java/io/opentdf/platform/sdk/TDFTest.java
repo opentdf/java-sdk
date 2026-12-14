@@ -96,7 +96,7 @@ public class TDFTest {
                             keyAccess.url.replaceFirst("^https://example.com/kas", ""));
                 }
                 var bytes = Base64.getDecoder().decode(keyAccess.wrappedKey);
-                if (sessionKeyType.isEc()) {
+                if ("ec-wrapped".equals(keyAccess.keyType)) {
                     var kasPrivateKey = CryptoUtils
                             .getPrivateKeyPEM(keypairs.get(index).getPrivate());
                     var privateKey = PemTestUtils.privateKeyFromPem(kasPrivateKey);
@@ -221,7 +221,7 @@ public class TDFTest {
                         Config.newTDFReaderConfig(
                                 Config.withAssertionVerificationKeys(
                                         assertionVerificationKeys),
-                                Config.WithSessionKeyType(KeyType.EC256Key))));
+                                Config.withSessionEncryptionMechanism(KeyType.EC256Key))));
 
         for (TDFConfigPair configPair : tdfConfigPairs) {
             String plainText = "this is extremely sensitive stuff!!!";
