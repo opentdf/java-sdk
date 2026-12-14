@@ -137,7 +137,7 @@ public class Config {
     public static TDFReaderConfig newTDFReaderConfig(Consumer<TDFReaderConfig>... options) {
         TDFReaderConfig config = new TDFReaderConfig();
         config.disableAssertionVerification = false;
-        config.sessionKeyType = KeyType.RSA2048Key;
+        config.sessionKeyType = null;
         config.kasAllowlist = new HashSet<>();
         for (Consumer<TDFReaderConfig> option : options) {
             option.accept(config);
@@ -156,6 +156,10 @@ public class Config {
 
     /**
      * Explicitly selects the session encryption mechanism used when requesting a key rewrap from KAS.
+     * When omitted from {@link #newTDFReaderConfig}, the SDK defaults to {@link KeyType#MLKEM1024Key}
+     * with automatic fallback to {@link KeyType#RSA4096Key} if no ML-KEM provider is available or if
+     * the KAS rejects the ML-KEM {@code clientPublicKey}. When specified explicitly, the SDK fails
+     * closed and never falls back.
      *
      * @param keyType a supported session encryption mechanism ({@code rsa:2048}, {@code rsa:3072},
      *                {@code rsa:4096}, {@code ec:secp256r1}, {@code ec:secp384r1},

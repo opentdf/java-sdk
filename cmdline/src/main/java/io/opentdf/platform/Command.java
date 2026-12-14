@@ -90,14 +90,20 @@ class Command {
 
         // session-key-mlkem additionally requires a KemProvider that can generate
         // ML-KEM-768 and ML-KEM-1024 session keys (e.g. sdk-pqc-bc), which the
-        // fips Maven profile excludes. Probe by generating one of each rather
-        // than checking the registry: a provider can be registered for these
-        // types yet only wrap and unwrap, since generateSessionKey defaults to
-        // unsupported.
+        // fips Maven profile excludes. session-encryption-mechanism-default-mlkem
+        // requires ML-KEM-1024 session key generation so omitted decrypts default
+        // to mlkem:1024 instead of falling back immediately to rsa:4096. Probe by
+        // generating keys rather than checking the registry: a provider can be
+        // registered for these types yet only wrap and unwrap, since
+        // generateSessionKey defaults to unsupported.
         private static List<String> features() {
             List<String> features = new ArrayList<>(STATIC_FEATURES);
-            if (canGenerateSessionKey(KeyType.MLKEM768Key) && canGenerateSessionKey(KeyType.MLKEM1024Key)) {
+            boolean canMlkem1024 = canGenerateSessionKey(KeyType.MLKEM1024Key);
+            if (canGenerateSessionKey(KeyType.MLKEM768Key) && canMlkem1024) {
                 features.add("session-key-mlkem");
+            }
+            if (canMlkem1024) {
+                features.add("session-encryption-mechanism-default-mlkem");
             }
             return features;
         }
