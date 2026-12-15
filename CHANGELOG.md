@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.21.0](https://github.com/opentdf/java-sdk/compare/v0.20.1...v0.21.0) (2026-12-15)
+
+
+### Features
+
+* **cmdline,examples:** DSPX-5816 adopt --session-encryption-mechanism and advertise session-key-rsa4096 ([#449](https://github.com/opentdf/java-sdk/issues/449)) ([6b8688c](https://github.com/opentdf/java-sdk/commit/6b8688c07191f96b02dba6347e3f1feed9157f5e))
+* **sdk:** deprecate KAS getPublicKey ([#454](https://github.com/opentdf/java-sdk/issues/454)) ([53670ab](https://github.com/opentdf/java-sdk/commit/53670abf82de9f2519e499f1e0f32966d35ab75a))
+* **sdk:** DSPX-5816 add rsa:3072/rsa:4096 session keys, strict validation, and withSessionEncryptionMechanism ([#448](https://github.com/opentdf/java-sdk/issues/448)) ([799fed9](https://github.com/opentdf/java-sdk/commit/799fed93d25e7013724fa5096d129c5ae73178bb))
+
+
+### Bug Fixes
+
+* **ci:** skip release-please on release events ([#452](https://github.com/opentdf/java-sdk/issues/452)) ([b2b1390](https://github.com/opentdf/java-sdk/commit/b2b13908b04b4ebbd94eba1597190b2b5c2396dd))
+
 ## [0.20.1](https://github.com/opentdf/java-sdk/compare/v0.20.0...v0.20.1) (2026-12-07)
 
 
