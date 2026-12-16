@@ -38,11 +38,11 @@ public class TDFE2ETest {
 
         List<TDFConfigPair> tdfConfigPairs = List.of(
                 new TDFConfigPair(
-                        Config.newTDFConfig(Config.withKasInformation(kasInfo)),
+                        Config.newTDFConfig(Config.withAutoconfigure(false), Config.withKasInformation(kasInfo)),
                         Config.newTDFReaderConfig()
                 ),
                 new TDFConfigPair(
-                        Config.newTDFConfig(Config.withKasInformation(kasInfo), Config.WithWrappingKeyAlg(KeyType.EC256Key)),
+                        Config.newTDFConfig(Config.withAutoconfigure(false), Config.withKasInformation(kasInfo), Config.WithWrappingKeyAlg(KeyType.EC256Key)),
                         Config.newTDFReaderConfig(Config.WithSessionKeyType(KeyType.EC256Key))
                 )
         );

@@ -24,6 +24,12 @@ import io.opentdf.platform.kas.PublicKeyRequest;
 import io.opentdf.platform.kas.PublicKeyResponse;
 import io.opentdf.platform.kas.RewrapRequest;
 import io.opentdf.platform.kas.RewrapResponse;
+import io.opentdf.platform.policy.Algorithm;
+import io.opentdf.platform.policy.Attribute;
+import io.opentdf.platform.policy.AttributeRuleTypeEnum;
+import io.opentdf.platform.policy.SimpleKasKey;
+import io.opentdf.platform.policy.SimpleKasPublicKey;
+import io.opentdf.platform.policy.Value;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import org.junit.jupiter.api.Test;
@@ -48,6 +54,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.nio.charset.StandardCharsets;
@@ -128,6 +135,78 @@ public class KASClientTest {
             if (server != null) {
                 server.shutdownNow();
             }
+        }
+    }
+
+    @Test
+    void offlineMappedKeyDoesNotCallPublicKeyAfterCacheEviction() throws IOException {
+        var mappedPair = CryptoUtils.generateRSAKeypair();
+        var serverPair = CryptoUtils.generateRSAKeypair();
+        String mappedPem = CryptoUtils.getPublicKeyPEM(mappedPair.getPublic());
+        String serverPem = CryptoUtils.getPublicKeyPEM(serverPair.getPublic());
+        var publicKeyCalls = new AtomicInteger();
+        AccessServiceGrpc.AccessServiceImplBase accessService = new AccessServiceGrpc.AccessServiceImplBase() {
+            @Override
+            public void publicKey(PublicKeyRequest request, StreamObserver<PublicKeyResponse> responseObserver) {
+                publicKeyCalls.incrementAndGet();
+                responseObserver.onNext(PublicKeyResponse.newBuilder()
+                        .setKid("server-key").setPublicKey(serverPem).build());
+                responseObserver.onCompleted();
+            }
+        };
+
+        Server server = startServer(accessService);
+        try {
+            String kasUrl = "http://localhost:" + server.getPort();
+            var mappedKey = SimpleKasKey.newBuilder().setKasUri(kasUrl)
+                    .setPublicKey(SimpleKasPublicKey.newBuilder()
+                            .setKid("mapped-key")
+                            .setAlgorithm(Algorithm.ALGORITHM_RSA_2048)
+                            .setPem(mappedPem))
+                    .build();
+            var attribute = Attribute.newBuilder()
+                    .setFqn("https://example.com/attr/classification")
+                    .setRule(AttributeRuleTypeEnum.ATTRIBUTE_RULE_TYPE_ENUM_ALL_OF)
+                    .build();
+            var value = Value.newBuilder().setAttribute(attribute)
+                    .setFqn("https://example.com/attr/classification/value/private")
+                    .addKasKeys(mappedKey).build();
+            var config = Config.newTDFConfig(Config.withDataAttributeValues(value));
+            var dpopKey = new RSAKey.Builder((RSAPublicKey) serverPair.getPublic())
+                    .privateKey(serverPair.getPrivate()).build();
+            try (var kas = new KASClient(httpClient, aclientFactory, new DefaultSrtSigner(dpopKey), true)) {
+                var cache = kas.getKeyCache();
+                var cachedKey = new Config.KASInfo();
+                cachedKey.URL = kasUrl;
+                cachedKey.KID = "mapped-key";
+                cachedKey.Algorithm = "rsa:2048";
+                cachedKey.PublicKey = mappedPem;
+                cache.store(cachedKey);
+                var services = new FakeServicesBuilder().setKas(kas).build();
+                var planner = new Planner(config, services, (svc, cfg) -> {
+                    var granter = Autoconfigure.createGranter(svc, cfg);
+                    // Reproduce a key expiring between discovery and plan resolution.
+                    cache.clear();
+                    assertThat(cache.get(kasUrl, "rsa:2048", "mapped-key")).isNull();
+                    return granter;
+                });
+
+                var splits = planner.getSplits();
+
+                assertThat(splits).containsOnlyKeys("");
+                assertThat(splits.get("")).hasSize(1);
+                var resolved = splits.get("").get(0);
+                assertThat(resolved.URL).isEqualTo(kasUrl);
+                assertThat(resolved.KID).isEqualTo("mapped-key");
+                assertThat(resolved.Algorithm).isEqualTo("rsa:2048");
+                assertThat(resolved.PublicKey).isEqualTo(mappedPem);
+                byte[] secret = "offline mapped key".getBytes(StandardCharsets.UTF_8);
+                byte[] wrapped = new AsymEncryption(resolved.PublicKey).encrypt(secret);
+                assertThat(new AsymDecryption(mappedPair.getPrivate()).decrypt(wrapped)).containsExactly(secret);
+                assertThat(publicKeyCalls.get()).isZero();
+            }
+        } finally {
+            server.shutdownNow();
         }
     }
 
