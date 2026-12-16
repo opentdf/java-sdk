@@ -7,7 +7,13 @@ import com.nimbusds.jose.jwk.JWK;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import io.opentdf.platform.policy.Algorithm;
+import io.opentdf.platform.policy.AttributeRuleTypeEnum;
 import io.opentdf.platform.policy.KeyAccessServer;
+import io.opentdf.platform.policy.SimpleKasKey;
+import io.opentdf.platform.policy.SimpleKasPublicKey;
+import io.opentdf.platform.policy.attributes.AttributesServiceClientInterface;
+import io.opentdf.platform.policy.attributes.GetKeyMappingsByFqnsResponse;
 import io.opentdf.platform.policy.kasregistry.KeyAccessServerRegistryServiceClient;
 import io.opentdf.platform.policy.kasregistry.ListKeyAccessServersRequest;
 import io.opentdf.platform.policy.kasregistry.ListKeyAccessServersResponse;
@@ -50,7 +56,10 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -267,6 +276,69 @@ public class TDFTest {
                     .containsExactlyInAnyOrder("https://example.org/attr/a/value/b",
                             "https://example.org/attr/c/value/d");
         }
+    }
+
+    @Test
+    void autoconfigureEncryptsWithMappedPemWithoutKasLookupOrUsableCache() throws Exception {
+        String fqn = "https://example.com/attr/classification/value/private";
+        String kasUrl = "https://example.com/kas0";
+        var mappedKey = SimpleKasKey.newBuilder()
+                .setKasUri(kasUrl)
+                .setPublicKey(SimpleKasPublicKey.newBuilder()
+                        .setAlgorithm(Algorithm.ALGORITHM_RSA_2048)
+                        .setKid("mapped-rsa-key")
+                        .setPem(CryptoUtils.getPublicKeyPEM(keypairs.get(0).getPublic())))
+                .build();
+        var attributes = mock(AttributesServiceClientInterface.class);
+        var mappings = GetKeyMappingsByFqnsResponse.newBuilder()
+                .putFqnKeyMappings(fqn, GetKeyMappingsByFqnsResponse.AttributeKeyMapping.newBuilder()
+                        .setRule(AttributeRuleTypeEnum.ATTRIBUTE_RULE_TYPE_ENUM_ALL_OF)
+                        .addKeys(mappedKey)
+                        .build())
+                .build();
+        when(attributes.getKeyMappingsByFqnsBlocking(any(), any()))
+                .thenReturn(TestUtil.successfulUnaryCall(mappings));
+
+        // A cache lookup would return unusable material, and cache stores do nothing.
+        var poison = new Config.KASInfo();
+        poison.URL = kasUrl;
+        poison.KID = "mapped-rsa-key";
+        poison.Algorithm = "rsa:2048";
+        poison.PublicKey = "not a public key";
+        var unusableCache = mock(KASKeyCache.class, invocation ->
+                invocation.getMethod().getName().equals("get") ? poison : null);
+        var lookupKas = mock(SDK.KAS.class);
+        when(lookupKas.getKeyCache()).thenReturn(unusableCache);
+        when(lookupKas.unwrap(any(), any(), any())).thenAnswer(invocation ->
+                kas.unwrap(invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2)));
+        var tdf = new TDF(new FakeServicesBuilder().setKas(lookupKas)
+                .setAttributesService(attributes)
+                .setKeyAccessServerRegistryService(kasRegistryService)
+                .build());
+        byte[] plaintext = "mapped key encryption".getBytes(StandardCharsets.UTF_8);
+        var output = new ByteArrayOutputStream();
+
+        var manifest = tdf.createTDF(new ByteArrayInputStream(plaintext), output,
+                Config.newTDFConfig(Config.withDataAttributes(fqn),
+                        Config.WithWrappingKeyAlg(KeyType.EC256Key))).getManifest();
+
+        assertThat(manifest.encryptionInformation.keyAccessObj).hasSize(1);
+        var keyAccess = manifest.encryptionInformation.keyAccessObj.get(0);
+        assertThat(keyAccess.url).isEqualTo(kasUrl);
+        assertThat(keyAccess.kid).isEqualTo("mapped-rsa-key");
+        // The mapped private key must unwrap the actual encrypted key, not just match metadata.
+        assertThat(new AsymDecryption(keypairs.get(0).getPrivate())
+                .decrypt(Base64.getDecoder().decode(keyAccess.wrappedKey))).hasSize(32);
+        verify(lookupKas, never()).getPublicKey(any());
+        verify(attributes).getKeyMappingsByFqnsBlocking(
+                argThat(request -> request.getFqnsList().equals(List.of(fqn))), any());
+        verify(attributes, never()).getAttributeValuesByFqnsBlocking(any(), any());
+
+        var decrypted = new ByteArrayOutputStream();
+        tdf.loadTDF(new SeekableInMemoryByteChannel(output.toByteArray()), platformUrl)
+                .readPayload(decrypted);
+        assertThat(decrypted.toByteArray()).containsExactly(plaintext);
+        verify(lookupKas).unwrap(any(), any(), any());
     }
 
     @Test

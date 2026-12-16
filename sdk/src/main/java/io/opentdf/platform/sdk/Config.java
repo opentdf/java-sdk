@@ -253,10 +253,7 @@ public class Config {
             Autoconfigure.AttributeValueFQN attrValFqn = new Autoconfigure.AttributeValueFQN(a);
             attrValFqns.add(attrValFqn);
         }
-        return (TDFConfig config) -> {
-            config.attributeValues = null;
-            config.attributes.addAll(attrValFqns);
-        };
+        return (TDFConfig config) -> config.attributes.addAll(attrValFqns);
     }
 
     public static Consumer<TDFConfig> withDataAttributeValues(String... attributes) throws AutoConfigureException {
@@ -265,10 +262,7 @@ public class Config {
             Autoconfigure.AttributeValueFQN attrValFqn = new Autoconfigure.AttributeValueFQN(a);
             attrValFqns.add(attrValFqn);
         }
-        return (TDFConfig config) -> {
-            config.attributeValues = null;
-            config.attributes.addAll(attrValFqns);
-        };
+        return (TDFConfig config) -> config.attributes.addAll(attrValFqns);
     }
 
     // WithDataAttributeValues appends the given data attributes to the bound
@@ -287,6 +281,9 @@ public class Config {
             attrValFqns.add(afqn);
         }
         return (TDFConfig config) -> {
+            if (config.attributeValues == null) {
+                config.attributeValues = new ArrayList<>();
+            }
             config.attributes.addAll(attrValFqns);
             config.attributeValues.addAll(attrVals);
         };

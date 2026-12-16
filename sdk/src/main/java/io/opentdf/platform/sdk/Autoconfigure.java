@@ -1,24 +1,17 @@
 package io.opentdf.platform.sdk;
 
-import com.connectrpc.Code;
 import com.connectrpc.ConnectException;
-import com.connectrpc.ResponseMessageKt;
-import io.opentdf.platform.policy.Algorithm;
 import io.opentdf.platform.policy.Attribute;
 import io.opentdf.platform.policy.AttributeRuleTypeEnum;
-import io.opentdf.platform.policy.KeyAccessServer;
 import io.opentdf.platform.policy.SimpleKasKey;
 import io.opentdf.platform.policy.Value;
 import io.opentdf.platform.policy.attributes.AttributesServiceClientInterface;
-import io.opentdf.platform.policy.attributes.GetAttributeValuesByFqnsRequest;
-import io.opentdf.platform.policy.attributes.GetAttributeValuesByFqnsResponse;
 import io.opentdf.platform.policy.attributes.GetKeyMappingsByFqnsRequest;
 import io.opentdf.platform.policy.attributes.GetKeyMappingsByFqnsResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nonnull;
-import javax.annotation.Nullable;
 import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
@@ -29,6 +22,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -49,12 +43,11 @@ class RuleType {
     public static final String ALL_OF = "allOf";
     public static final String ANY_OF = "anyOf";
     public static final String UNSPECIFIED = "unspecified";
-    public static final String EMPTY_TERM = "DEFAULT";
 }
 
 /**
  * The Autoconfigure class provides methods for configuring and retrieving
- * grants related to attribute values and KAS (Key Access Server) keys.
+ * mapped KAS (Key Access Server) keys related to attribute values.
  * This class includes functionality to create granter instances based on
  * attributes either from a list of attribute values or from a service.
  */
@@ -71,6 +64,7 @@ public class Autoconfigure {
         final String splitID;
         final String kid;
         final KeyType keyType;
+        final String pem;
 
         @Override
         public String toString() {
@@ -86,19 +80,24 @@ public class Autoconfigure {
         public boolean equals(Object o) {
             if (o == null || getClass() != o.getClass()) return false;
             KeySplitTemplate that = (KeySplitTemplate) o;
-            return Objects.equals(kas, that.kas) && Objects.equals(splitID, that.splitID) && Objects.equals(kid, that.kid) && keyType == that.keyType;
+            return Objects.equals(kas, that.kas) && Objects.equals(splitID, that.splitID) && Objects.equals(kid, that.kid) && keyType == that.keyType && Objects.equals(pem, that.pem);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(kas, splitID, kid, keyType);
+            return Objects.hash(kas, splitID, kid, keyType, pem);
         }
 
         public KeySplitTemplate(String kas, String splitID, String kid, KeyType keyType) {
+            this(kas, splitID, kid, keyType, null);
+        }
+
+        public KeySplitTemplate(String kas, String splitID, String kid, KeyType keyType, String pem) {
             this.kas = kas;
             this.splitID = splitID;
             this.kid = kid;
             this.keyType = keyType;
+            this.pem = pem;
         }
     }
 
@@ -132,6 +131,10 @@ public class Autoconfigure {
         }
     }
 
+    private static String normalizeFqn(String fqn) {
+        return fqn.toLowerCase(Locale.ROOT);
+    }
+
     // Utility class for an attribute name FQN.
     static class AttributeNameFQN {
         private final String url;
@@ -151,7 +154,7 @@ public class Autoconfigure {
             }
 
             this.url = url;
-            this.key = url.toLowerCase();
+            this.key = normalizeFqn(url);
         }
 
         @Override
@@ -215,7 +218,7 @@ public class Autoconfigure {
             }
 
             this.url = url;
-            this.key = url.toLowerCase();
+            this.key = normalizeFqn(url);
         }
 
         @Override
@@ -292,140 +295,81 @@ public class Autoconfigure {
         }
     }
 
-    static class KeyAccessGrant {
-        public Attribute attr;
-        public List<String> kases;
-
-        public KeyAccessGrant(Attribute attr, List<String> kases) {
-            this.attr = attr;
-            this.kases = kases;
-        }
-    }
-
     // Structure capable of generating a split plan from a given set of data tags.
     static class Granter {
         private final List<AttributeValueFQN> policy;
-        private final Map<String, KeyAccessGrant> grants = new HashMap<>();
-        private final Map<String, List<Config.KASInfo>> mappedKeys = new HashMap<>();
-        private boolean hasGrants = false;
-        private boolean hasMappedKeys = false;
+        private final Map<String, Attribute> definitions = new HashMap<>();
+        private final Map<String, List<PublicKeyInfo>> mappedKeys = new HashMap<>();
+        private final Map<String, Set<SimpleKasKey>> registeredKeys = new HashMap<>();
 
         Granter(List<AttributeValueFQN> policy) {
             this.policy = policy;
-        }
-
-        Map<String, KeyAccessGrant> getGrants() {
-            return new HashMap<>(grants);
         }
 
         List<AttributeValueFQN> getPolicy() {
             return policy;
         }
 
-        boolean addAllGrants(AttributeValueFQN fqn, List<KeyAccessServer> granted, List<SimpleKasKey> mapped, Attribute attr) {
-            boolean foundMappedKey = false;
-            for (var mappedKey: mapped) {
-                foundMappedKey = true;
-                mappedKeys.computeIfAbsent(fqn.key, k -> new ArrayList<>()).add(Config.KASInfo.fromSimpleKasKey(mappedKey));
-                grants.computeIfAbsent(fqn.key, k -> new KeyAccessGrant(attr, new ArrayList<>())).kases.add(mappedKey.getKasUri());
-            }
-
-            if (foundMappedKey) {
-                hasMappedKeys = true;
-                return true;
-            }
-
-            boolean foundGrantedKey = false;
-            for (var grantedKey: granted) {
-                foundGrantedKey = true;
-                grants.computeIfAbsent(fqn.key, k -> new KeyAccessGrant(attr, new ArrayList<>())).kases.add(grantedKey.getUri());
-                if (!grantedKey.getKasKeysList().isEmpty()) {
-                    for (var kas : grantedKey.getKasKeysList()) {
-                        mappedKeys.computeIfAbsent(fqn.key, k -> new ArrayList<>()).add(Config.KASInfo.fromSimpleKasKey(kas));
-                    }
-                    continue;
+        void addMappedKeys(AttributeValueFQN fqn, List<SimpleKasKey> keys, Attribute attr) {
+            Set<SimpleKasKey> keySet = new HashSet<>(keys);
+            if (definitions.containsKey(fqn.key)) {
+                if (definitions.get(fqn.key).getRuleValue() != attr.getRuleValue()
+                        || !registeredKeys.get(fqn.key).equals(keySet)) {
+                    throw new AutoConfigureException("conflicting mappings for attribute value [" + fqn.key + "]");
                 }
-                var cachedGrantKeys = grantedKey.getPublicKey().getCached().getKeysList();
-
-                if (logger.isDebugEnabled()) {
-                    logger.debug("found {} keys cached in policy service", cachedGrantKeys.size());
-                }
-
-                for (var cachedGrantKey: cachedGrantKeys) {
-                    var mappedKey = new Config.KASInfo();
-                    mappedKey.URL = grantedKey.getUri();
-                    mappedKey.KID = cachedGrantKey.getKid();
-                    mappedKey.Algorithm = KeyType.fromPublicKeyAlgorithm(cachedGrantKey.getAlg()).toString();
-                    mappedKey.PublicKey = cachedGrantKey.getPem();
-                    mappedKey.Default = false;
-                    mappedKeys.computeIfAbsent(fqn.key, k -> new ArrayList<>()).add(mappedKey);
-                }
+                return;
             }
-
-            if (!grants.containsKey(fqn.key)) {
-                grants.put(fqn.key, new KeyAccessGrant(attr, new ArrayList<>()));
+            List<PublicKeyInfo> mapped = new ArrayList<>();
+            for (SimpleKasKey key : keys) {
+                mapped.add(publicKeyInfo(key, "mapped key for [" + fqn + "]"));
             }
-
-            if (foundGrantedKey) {
-                hasGrants = true;
-            }
-            return foundGrantedKey;
+            definitions.put(fqn.key, attr);
+            registeredKeys.put(fqn.key, keySet);
+            mappedKeys.put(fqn.key, mapped);
         }
 
-        KeyAccessGrant byAttribute(AttributeValueFQN fqn) {
-            return grants.get(fqn.key);
+        private static PublicKeyInfo publicKeyInfo(SimpleKasKey key, String description) {
+            var publicKey = key.getPublicKey();
+            if (key.getKasUri().trim().equalsIgnoreCase("DEFAULT")) {
+                throw new AutoConfigureException(description + " has an invalid KAS URI: DEFAULT");
+            }
+            if (key.getKasUri().isBlank() || publicKey.getKid().isBlank() || publicKey.getPem().isBlank()) {
+                throw new AutoConfigureException(description + " must include a KAS URI, key ID and public key PEM");
+            }
+            KeyType type;
+            try {
+                type = KeyType.fromAlgorithm(publicKey.getAlgorithm());
+            } catch (IllegalArgumentException e) {
+                throw new AutoConfigureException(description + " has an unsupported algorithm", e);
+            }
+            return new PublicKeyInfo(key.getKasUri(), publicKey.getKid(), type.toString(), publicKey.getPem());
         }
 
-        List<KeySplitTemplate> getSplits(List<String> defaultKases, Supplier<String> genSplitID, Supplier<Optional<SimpleKasKey>> baseKeySupplier) throws AutoConfigureException {
-            if (hasMappedKeys) {
-                logger.debug("generating plan from mapped keys");
+        List<KeySplitTemplate> getSplits(List<Config.KASInfo> defaultKases, Supplier<String> genSplitID, Supplier<Optional<SimpleKasKey>> baseKeySupplier) throws AutoConfigureException {
+            List<String> missing = new ArrayList<>();
+            boolean anyMapped = false;
+            for (AttributeValueFQN fqn : policy) {
+                List<PublicKeyInfo> keys = mappedKeys.get(fqn.key);
+                if (keys == null || keys.isEmpty()) {
+                    missing.add(fqn.toString());
+                } else {
+                    anyMapped = true;
+                }
+            }
+            if (anyMapped) {
+                if (!missing.isEmpty()) {
+                    throw new AutoConfigureException("no mapped keys for attribute values: " + String.join(", ", missing));
+                }
                 return planFromAttributes(genSplitID);
             }
-            if (hasGrants) {
-                logger.debug("generating plan from grants");
-                return planUsingGrants(genSplitID);
-            }
 
-            var baseKey = baseKeySupplier.get();
+            Optional<SimpleKasKey> baseKey = baseKeySupplier.get();
             if (baseKey.isPresent()) {
-                var key = baseKey.get();
-                String kas = key.getKasUri();
-                String splitID = "";
-                String kid = key.getPublicKey().getKid();
-                Algorithm algorithm = key.getPublicKey().getAlgorithm();
-                return Collections.singletonList(new KeySplitTemplate(kas, splitID, kid, KeyType.fromAlgorithm(algorithm)));
+                PublicKeyInfo key = publicKeyInfo(baseKey.get(), "base key");
+                return Collections.singletonList(new KeySplitTemplate(key.kas, "", key.kid, KeyType.fromString(key.algorithm), key.pem));
             }
 
-            logger.warn("no grants or mapped keys found, generating plan from default KASes. this is deprecated");
-            // this is a little bit weird because we don't take into account the KIDs here. This is the way
-            // that it works in the go SDK but it seems a bit odd
             return generatePlanFromDefaultKases(defaultKases, genSplitID);
-        }
-
-        @Nonnull
-        List<KeySplitTemplate> planUsingGrants(Supplier<String> genSplitID)
-                throws AutoConfigureException {
-            AttributeBooleanExpression b = constructAttributeBoolean();
-            BooleanKeyExpression k = insertKeysForAttribute(b);
-            if (k == null) {
-                throw new AutoConfigureException("Error inserting keys for attribute");
-            }
-
-            k = k.reduce();
-            int l = k.size();
-            if (l == 0) {
-                throw new AutoConfigureException("generated an empty plan");
-            }
-
-            List<KeySplitTemplate> steps = new ArrayList<>();
-            for (KeyClause v : k.values) {
-                String splitID = (l > 1) ? genSplitID.get() : "";
-                for (PublicKeyInfo o : v.values) {
-                    // grants only have KAS URLs, no KIDs or algorithms
-                    steps.add(new KeySplitTemplate(o.kas, splitID, null, null));
-                }
-            }
-            return steps;
         }
 
         @Nonnull
@@ -440,7 +384,7 @@ public class Autoconfigure {
             k = k.reduce();
             int l = k.size();
             if (l == 0) {
-                return Collections.emptyList();
+                throw new AutoConfigureException("mapped keys produced an empty plan");
             }
 
             List<KeySplitTemplate> steps = new ArrayList<>();
@@ -448,100 +392,46 @@ public class Autoconfigure {
                 String splitID = (l > 1) ? genSplitID.get() : "";
                 for (PublicKeyInfo o : v.values) {
                     KeyType keyType = o.algorithm != null ? KeyType.fromString(o.algorithm) : null;
-                    steps.add(new KeySplitTemplate(o.kas, splitID, o.kid, keyType));
+                    steps.add(new KeySplitTemplate(o.kas, splitID, o.kid, keyType, o.pem));
                 }
             }
             return steps;
         }
 
-        static List<KeySplitTemplate> generatePlanFromDefaultKases(List<String> defaultKas, Supplier<String> genSplitID) {
-            if (defaultKas.isEmpty()) {
-                throw new AutoConfigureException("no default KAS specified; required for grantless plans");
-            } else if (defaultKas.size() == 1) {
-                return Collections.singletonList(new KeySplitTemplate(defaultKas.get(0), "", null, null));
-            } else {
-                List<KeySplitTemplate> result = new ArrayList<>();
-                for (String kas : defaultKas) {
-                    result.add(new KeySplitTemplate(kas, genSplitID.get(), null, null));
-                }
-                return result;
+        static List<KeySplitTemplate> generatePlanFromDefaultKases(List<Config.KASInfo> defaultKases, Supplier<String> genSplitID) {
+            if (defaultKases == null || defaultKases.isEmpty() || defaultKases.stream().anyMatch(kas ->
+                    kas == null || kas.URL == null || kas.URL.isBlank()
+                            || kas.PublicKey == null || kas.PublicKey.isBlank())) {
+                throw new AutoConfigureException("no mapped keys or platform Base Key available; configure key mappings, "
+                        + "a platform Base Key, or a KAS URL and explicit public key PEM for every default KAS");
             }
-        }
-
-        BooleanKeyExpression insertKeysForAttribute(AttributeBooleanExpression e) throws AutoConfigureException {
-            List<KeyClause> kcs = new ArrayList<>(e.must.size());
-
-            for (SingleAttributeClause clause : e.must) {
-                List<PublicKeyInfo> kcv = new ArrayList<>(clause.values.size());
-
-                for (AttributeValueFQN term : clause.values) {
-                    KeyAccessGrant grant = byAttribute(term);
-                    if (grant == null) {
-                        throw new AutoConfigureException(String.format("no definition or grant found for [%s]", term));
-                    }
-
-                    List<String> kases = grant.kases;
-                    if (kases.isEmpty()) {
-                        kases = List.of(RuleType.EMPTY_TERM);
-                    }
-
-                    for (String kas : kases) {
-                        kcv.add(new PublicKeyInfo(kas));
-                    }
-                }
-
-                String op = ruleToOperator(clause.def.getRule());
-                if (op.equals(RuleType.UNSPECIFIED)) {
-                    logger.warn("Unknown attribute rule type: " + clause);
-                }
-
-                kcs.add(new KeyClause(op, kcv));
+            List<KeySplitTemplate> result = new ArrayList<>();
+            for (Config.KASInfo kas : defaultKases) {
+                KeyType keyType = kas.Algorithm == null || kas.Algorithm.isEmpty()
+                        ? null : KeyType.fromString(kas.Algorithm);
+                String splitID = defaultKases.size() == 1 ? "" : genSplitID.get();
+                result.add(new KeySplitTemplate(kas.URL, splitID, kas.KID, keyType, kas.PublicKey));
             }
-
-            return new BooleanKeyExpression(kcs);
+            return result;
         }
 
         BooleanKeyExpression assignKeysTo(AttributeBooleanExpression e) {
             var keyClauses = new ArrayList<KeyClause>();
             for (var clause : e.must) {
                 ArrayList<PublicKeyInfo> keys = new ArrayList<>();
-                if (clause.values.isEmpty()) {
-                    logger.warn("No values found for attribute {}", clause.def.getFqn());
-                    continue;
-                }
                 for (var value : clause.values) {
-                    var mapped = mappedKeys.get(value.key);
-                    if (mapped != null && !mapped.isEmpty()) {
-                        for (var kasInfo : mapped) {
-                            if (kasInfo.URL == null || kasInfo.URL.isEmpty()) {
-                                logger.warn("No KAS URL found for attribute value {}", value);
-                                continue;
-                            }
-                            keys.add(new PublicKeyInfo(kasInfo.URL, kasInfo.KID, kasInfo.Algorithm));
-                        }
-                        continue;
+                    List<PublicKeyInfo> mapped = mappedKeys.get(value.key);
+                    if (mapped == null || mapped.isEmpty()) {
+                        throw new AutoConfigureException("no mapped keys for attribute value [" + value + "]");
                     }
-                    // No mapped keys for this value; fall back to its URL-only legacy grants so
-                    // policies mixing mapped-key and legacy-grant values keep every KAS in the
-                    // plan. These grants carry only a KAS URL; the public key is resolved later.
-                    var grant = byAttribute(value);
-                    if (grant != null && !grant.kases.isEmpty()) {
-                        for (var kas : grant.kases) {
-                            keys.add(new PublicKeyInfo(kas));
-                        }
-                    } else {
-                        logger.warn("No keys found for attribute value {}", value);
-                    }
+                    keys.addAll(mapped);
                 }
-
                 String op = ruleToOperator(clause.def.getRule());
                 if (op.equals(RuleType.UNSPECIFIED)) {
                     logger.warn("Unknown attribute rule type {}", op);
                 }
-
                 keyClauses.add(new KeyClause(op, keys));
             }
-
             return new BooleanKeyExpression(keyClauses);
         }
 
@@ -560,9 +450,12 @@ public class Autoconfigure {
                 SingleAttributeClause clause = prefixes.get(a.getKey());
                 if (clause != null) {
                     clause.values.add(aP);
-                } else if (byAttribute(aP) != null) {
-                    var x = new SingleAttributeClause(byAttribute(aP).attr,
-                            new ArrayList<>(Arrays.asList(aP)));
+                } else {
+                    Attribute definition = definitions.get(aP.key);
+                    if (definition == null) {
+                        throw new AutoConfigureException("no definition for attribute value [" + aP + "]");
+                    }
+                    var x = new SingleAttributeClause(definition, new ArrayList<>(Arrays.asList(aP)));
                     prefixes.put(a.getKey(), x);
                     sortedPrefixes.add(a.getKey());
                 }
@@ -632,15 +525,13 @@ public class Autoconfigure {
             final String kas;
             final String kid;
             final String algorithm;
+            final String pem;
 
-            PublicKeyInfo(String kas) {
-                this(kas, null, null);
-            }
-
-            PublicKeyInfo(String kas, String kid, String algorithm) {
+            PublicKeyInfo(String kas, String kid, String algorithm, String pem) {
                 this.kas = Objects.requireNonNull(kas);
                 this.kid = kid;
                 this.algorithm = algorithm;
+                this.pem = pem;
             }
 
             String getKas() {
@@ -651,12 +542,12 @@ public class Autoconfigure {
             public boolean equals(Object o) {
                 if (o == null || getClass() != o.getClass()) return false;
                 PublicKeyInfo that = (PublicKeyInfo) o;
-                return Objects.equals(kas, that.kas) && Objects.equals(kid, that.kid) && Objects.equals(algorithm, that.algorithm);
+                return Objects.equals(kas, that.kas) && Objects.equals(kid, that.kid) && Objects.equals(algorithm, that.algorithm) && Objects.equals(pem, that.pem);
             }
 
             @Override
             public int hashCode() {
-                return Objects.hash(kas, kid, algorithm);
+                return Objects.hash(kas, kid, algorithm, pem);
             }
 
             @Override
@@ -675,10 +566,13 @@ public class Autoconfigure {
                 if ((this.algorithm == null) != (o.algorithm == null)) {
                     return this.algorithm == null ? -1 : 1;
                 }
-                if (this.algorithm != null) {
+                if (this.algorithm != null && this.algorithm.compareTo(o.algorithm) != 0) {
                     return this.algorithm.compareTo(o.algorithm);
                 }
-                return 0;
+                if ((this.pem == null) != (o.pem == null)) {
+                    return this.pem == null ? -1 : 1;
+                }
+                return this.pem == null ? 0 : this.pem.compareTo(o.pem);
             }
         }
 
@@ -693,9 +587,6 @@ public class Autoconfigure {
 
             @Override
             public String toString() {
-                if (values.size() == 1 && values.get(0).getKas().equals(RuleType.EMPTY_TERM)) {
-                    return "[" + RuleType.EMPTY_TERM + "]";
-                }
                 if (values.size() == 1) {
                     return "(" + values.get(0).getKas() + ")";
                 }
@@ -756,9 +647,6 @@ public class Autoconfigure {
                         }
                     } else {
                         for (PublicKeyInfo k : v.values) {
-                            if (k.getKas().equals(RuleType.EMPTY_TERM)) {
-                                continue;
-                            }
                             Disjunction terms = new Disjunction();
                             terms.add(k);
                             if (!within(conjunction, terms)) {
@@ -785,8 +673,7 @@ public class Autoconfigure {
                 Disjunction list = new Disjunction();
 
                 for (PublicKeyInfo e : l) {
-                    if (!Objects.equals(e.getKas(), RuleType.EMPTY_TERM) && !set.contains(e)) {
-                        set.add(e);
+                    if (set.add(e)) {
                         list.add(e);
                     }
                 }
@@ -865,148 +752,86 @@ public class Autoconfigure {
 
     }
 
-    // Given a policy (list of data attributes or tags),
-    // get a set of grants from attribute values to KASes.
-    // Unlike `NewGranterFromService`, this works offline.
+    // The cache argument is retained for callers compiled against the previous factory signature.
     static Granter newGranterFromAttributes(KASKeyCache keyCache, Value... attrValues) throws AutoConfigureException {
-        var attrsAndValues = Arrays.stream(attrValues).map(v -> {
-            if (!v.hasAttribute()) {
+        List<AttributeValueFQN> policy = new ArrayList<>();
+        for (Value value : attrValues) {
+            if (!value.hasAttribute()) {
                 throw new AutoConfigureException("tried to use an attribute that is not initialized");
             }
-            return GetAttributeValuesByFqnsResponse.AttributeAndValue.newBuilder()
-                    .setValue(v)
-                    .setAttribute(v.getAttribute())
-                    .build();
-        }).collect(Collectors.toList());
-
-        return getGranter(keyCache, attrsAndValues);
-    }
-
-    // Gets a directory of KAS grants for a list of attribute FQNs.
-    //
-    // Resolution uses GetKeyMappingsByFqns, which returns the effective mapped KAS
-    // keys per value (value > definition > namespace precedence, resolved
-    // server-side). Values that resolve to no mapped keys (e.g. configured only with
-    // legacy KAS grants) fall back to GetAttributeValuesByFqns so their grants still
-    // resolve. Older platforms that do not expose GetKeyMappingsByFqns fall back to
-    // the full attribute lookup for all values.
-    static Granter newGranterFromService(AttributesServiceClientInterface as, KASKeyCache keyCache, AttributeValueFQN... fqns) throws AutoConfigureException {
-        GetKeyMappingsByFqnsResponse km;
-        try {
-            GetKeyMappingsByFqnsRequest request = GetKeyMappingsByFqnsRequest.newBuilder()
-                    .addAllFqns(Arrays.stream(fqns).map(AttributeValueFQN::toString).collect(Collectors.toList()))
-                    .build();
-            km = RequestHelper.getOrThrow(
-                    as.getKeyMappingsByFqnsBlocking(request, Collections.emptyMap()).execute()
-            );
-        } catch (ConnectException e) {
-            if (e.getCode() == Code.UNIMPLEMENTED) {
-                return newGranterFromAttributeValues(as, keyCache, Arrays.asList(fqns));
+            policy.add(new AttributeValueFQN(value.getFqn()));
+        }
+        Granter granter = new Granter(policy);
+        for (int i = 0; i < attrValues.length; i++) {
+            Value value = attrValues[i];
+            Attribute attribute = value.getAttribute();
+            List<SimpleKasKey> keys = value.getKasKeysList();
+            if (keys.isEmpty()) {
+                keys = attribute.getKasKeysList();
             }
-            throw new AutoConfigureException("error getting key mappings for attribute FQNs", e);
-        }
-
-        Granter grants = new Granter(Arrays.asList(fqns));
-        Map<String, GetKeyMappingsByFqnsResponse.AttributeKeyMapping> mappings = km.getFqnKeyMappingsMap();
-        List<AttributeValueFQN> fallback = new ArrayList<>();
-        for (AttributeValueFQN fqn : fqns) {
-            var mapping = mappings.get(fqn.getKey());
-            if (mapping == null || mapping.getKeysList().isEmpty()) {
-                // No mapped keys (legacy-grant-only, unconfigured, or omitted); resolve
-                // via the full attribute lookup below.
-                fallback.add(fqn);
-                continue;
+            if (keys.isEmpty()) {
+                keys = attribute.getNamespace().getKasKeysList();
             }
-            // Only the FQN prefix and rule are read downstream (constructAttributeBoolean),
-            // so a minimal attribute is sufficient.
-            Attribute attr = Attribute.newBuilder()
-                    .setFqn(fqn.prefix().toString())
-                    .setRule(mapping.getRule())
-                    .build();
-            grants.addAllGrants(fqn, Collections.emptyList(), mapping.getKeysList(), attr);
-            storeKeysToCache(Collections.emptyList(), mapping.getKeysList(), keyCache);
-        }
-
-        if (!fallback.isEmpty()) {
-            GetAttributeValuesByFqnsResponse av = fetchAttributeValues(as, fallback);
-            addGrantsFromAttributeValues(grants, keyCache, new ArrayList<>(av.getFqnAttributeValuesMap().values()));
-        }
-
-        return grants;
-    }
-
-    // Resolves grants for the given FQNs via the full GetAttributeValuesByFqns lookup.
-    private static Granter newGranterFromAttributeValues(AttributesServiceClientInterface as, KASKeyCache keyCache, List<AttributeValueFQN> fqns) throws AutoConfigureException {
-        GetAttributeValuesByFqnsResponse av = fetchAttributeValues(as, fqns);
-        return getGranter(keyCache, new ArrayList<>(av.getFqnAttributeValuesMap().values()));
-    }
-
-    private static GetAttributeValuesByFqnsResponse fetchAttributeValues(AttributesServiceClientInterface as, List<AttributeValueFQN> fqns) throws AutoConfigureException {
-        GetAttributeValuesByFqnsRequest request = GetAttributeValuesByFqnsRequest.newBuilder()
-                .addAllFqns(fqns.stream().map(AttributeValueFQN::toString).collect(Collectors.toList()))
-                .build();
-        return ResponseMessageKt.getOrThrow(
-                as.getAttributeValuesByFqnsBlocking(request, Collections.emptyMap()).execute()
-        );
-    }
-
-
-    static Autoconfigure.Granter createGranter(SDK.Services services, Config.TDFConfig tdfConfig) {
-        Autoconfigure.Granter granter = new Autoconfigure.Granter(new ArrayList<>());
-        if (tdfConfig.attributeValues != null && !tdfConfig.attributeValues.isEmpty()) {
-            granter = Autoconfigure.newGranterFromAttributes(services.kas().getKeyCache(), tdfConfig.attributeValues.toArray(new Value[0]));
-        } else if (tdfConfig.attributes != null && !tdfConfig.attributes.isEmpty()) {
-            granter = Autoconfigure.newGranterFromService(services.attributes(), services.kas().getKeyCache(),
-                    tdfConfig.attributes.toArray(new Autoconfigure.AttributeValueFQN[0]));
+            granter.addMappedKeys(policy.get(i), keys, attribute);
         }
         return granter;
     }
 
-    private static Granter getGranter(@Nullable KASKeyCache keyCache, List<GetAttributeValuesByFqnsResponse.AttributeAndValue> values) {
-        List<AttributeValueFQN> attributeValues = values.stream()
-                .map(GetAttributeValuesByFqnsResponse.AttributeAndValue::getValue)
-                .map(Value::getFqn)
-                .map(AttributeValueFQN::new)
-                .collect(Collectors.toList());
+    // The service resolves value > definition > namespace mapping precedence.
+    // An absent mapping is unmapped, not a reason to issue a legacy attribute lookup.
+    static Granter newGranterFromService(AttributesServiceClientInterface as, KASKeyCache keyCache, AttributeValueFQN... fqns) throws AutoConfigureException {
+        GetKeyMappingsByFqnsRequest request = GetKeyMappingsByFqnsRequest.newBuilder()
+                .addAllFqns(Arrays.stream(fqns).map(AttributeValueFQN::toString).collect(Collectors.toList()))
+                .build();
+        GetKeyMappingsByFqnsResponse response;
+        try {
+            response = RequestHelper.getOrThrow(as.getKeyMappingsByFqnsBlocking(request, Collections.emptyMap()).execute());
+        } catch (ConnectException e) {
+            throw new AutoConfigureException("error getting key mappings for attribute FQNs", e);
+        }
 
-        Granter grants = new Granter(attributeValues);
-        addGrantsFromAttributeValues(grants, keyCache, values);
-        return grants;
-    }
-
-    // Populates an existing Granter from GetAttributeValuesByFqns results, resolving
-    // grants with value > definition > namespace precedence.
-    private static void addGrantsFromAttributeValues(Granter grants, @Nullable KASKeyCache keyCache,
-            List<GetAttributeValuesByFqnsResponse.AttributeAndValue> values) {
-        for (var attributeAndValue: values) {
-            String fqnstr = attributeAndValue.getValue().getFqn();
-            AttributeValueFQN fqn = new AttributeValueFQN(fqnstr);
-
-            var value = attributeAndValue.getValue();
-            var attribute = attributeAndValue.getAttribute();
-            var namespace = attribute.getNamespace();
-
-            if (grants.addAllGrants(fqn, value.getGrantsList(), value.getKasKeysList(), attribute)) {
-                storeKeysToCache(value.getGrantsList(), value.getKasKeysList(), keyCache);
+        Granter granter = new Granter(Arrays.asList(fqns));
+        Map<String, GetKeyMappingsByFqnsResponse.AttributeKeyMapping> mappings = new HashMap<>();
+        for (var entry : response.getFqnKeyMappingsMap().entrySet()) {
+            String normalized = normalizeFqn(entry.getKey());
+            var mapping = entry.getValue();
+            var previous = mappings.putIfAbsent(normalized, mapping);
+            if (previous != null && (previous.getRuleValue() != mapping.getRuleValue()
+                    || !new HashSet<>(previous.getKeysList()).equals(new HashSet<>(mapping.getKeysList())))) {
+                throw new AutoConfigureException("conflicting key mappings in service response for [" + normalized + "]");
+            }
+        }
+        for (AttributeValueFQN fqn : fqns) {
+            var mapping = mappings.get(fqn.getKey());
+            if (mapping == null) {
                 continue;
             }
-            if (grants.addAllGrants(fqn, attribute.getGrantsList(), attribute.getKasKeysList(), attribute)) {
-                storeKeysToCache(attribute.getGrantsList(), attribute.getKasKeysList(), keyCache);
-                continue;
-            }
-            if (grants.addAllGrants(fqn, namespace.getGrantsList(), namespace.getKasKeysList(), attribute)) {
-                storeKeysToCache(namespace.getGrantsList(), namespace.getKasKeysList(), keyCache);
-            }
+            Attribute attr = Attribute.newBuilder().setFqn(fqn.prefix().toString()).setRule(mapping.getRule()).build();
+            granter.addMappedKeys(fqn, mapping.getKeysList(), attr);
         }
+        return granter;
     }
 
-    static void storeKeysToCache(List<KeyAccessServer> kases, List<SimpleKasKey> kasKeys, KASKeyCache keyCache) {
-        if (keyCache == null) {
-            return;
+    static Autoconfigure.Granter createGranter(SDK.Services services, Config.TDFConfig tdfConfig) {
+        if (tdfConfig.attributeValues != null && !tdfConfig.attributeValues.isEmpty()) {
+            Set<String> offlineFqns = tdfConfig.attributeValues.stream()
+                    .map(value -> new AttributeValueFQN(value.getFqn()).getKey())
+                    .collect(Collectors.toSet());
+            if (tdfConfig.attributes != null) {
+                List<String> missing = tdfConfig.attributes.stream()
+                        .filter(fqn -> !offlineFqns.contains(fqn.getKey()))
+                        .map(AttributeValueFQN::toString)
+                        .collect(Collectors.toList());
+                if (!missing.isEmpty()) {
+                    throw new AutoConfigureException("cannot combine offline attribute values with additional attribute FQNs: "
+                            + String.join(", ", missing));
+                }
+            }
+            return Autoconfigure.newGranterFromAttributes(null, tdfConfig.attributeValues.toArray(new Value[0]));
+        } else if (tdfConfig.attributes != null && !tdfConfig.attributes.isEmpty()) {
+            return Autoconfigure.newGranterFromService(services.attributes(), null,
+                    tdfConfig.attributes.toArray(new Autoconfigure.AttributeValueFQN[0]));
         }
-        for (var kas : kases) {
-            Config.KASInfo.fromKeyAccessServer(kas).forEach(keyCache::store);
-        }
-        kasKeys.stream().map(Config.KASInfo::fromSimpleKasKey).forEach(keyCache::store);
+        return new Autoconfigure.Granter(new ArrayList<>());
     }
 }

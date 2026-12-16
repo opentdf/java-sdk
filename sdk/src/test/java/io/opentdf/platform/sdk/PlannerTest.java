@@ -9,6 +9,8 @@ import io.opentdf.platform.policy.Attribute;
 import io.opentdf.platform.policy.AttributeRuleTypeEnum;
 import io.opentdf.platform.policy.SimpleKasKey;
 import io.opentdf.platform.policy.SimpleKasPublicKey;
+import io.opentdf.platform.policy.attributes.AttributesServiceClientInterface;
+import io.opentdf.platform.policy.attributes.GetKeyMappingsByFqnsResponse;
 import io.opentdf.platform.wellknownconfiguration.GetWellKnownConfigurationResponse;
 import io.opentdf.platform.wellknownconfiguration.WellKnownServiceClientInterface;
 import org.assertj.core.api.Assertions;
@@ -16,18 +18,22 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 class PlannerTest {
 
@@ -127,7 +133,7 @@ class PlannerTest {
 
         assertThatThrownBy(planner::getSplits)
                 .isInstanceOf(AutoConfigureException.class)
-                .hasMessage("no default KAS specified; required for grantless plans");
+                .hasMessageContaining("explicit public key PEM");
         Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
     }
 
@@ -136,7 +142,7 @@ class PlannerTest {
     void autoconfigureWrapsWithDiscoveredBaseKeyWithoutCallingKas(String wireAlgorithm) {
         var wellknownService = wellknownService(baseKeyConfiguration(structuredBaseKey(wireAlgorithm)));
         var kas = Mockito.mock(SDK.KAS.class);
-        // KAS's default key for the algorithm differs from the base key (GAT-2345: swe-rsa-2048 vs r2)
+        // The KAS default key differs from the base key.
         var kasDefaultKey = new Config.KASInfo();
         kasDefaultKey.URL = "https://example.com/base_key";
         kasDefaultKey.KID = "kas-default-kid";
@@ -147,6 +153,8 @@ class PlannerTest {
         var config = configWithUnmappedAttribute();
         // A different configured default makes loss of the base key's algorithm observable.
         config.wrappingKeyType = KeyType.RSA2048Key;
+        config.kasInfoList.add(explicitKey("https://example.com/base_key", "thekid", "rsa:2048", "stale-pem", true));
+        config.kasInfoList.add(explicitKey("https://other.example.com", "other", null, null, true));
         var planner = new Planner(config, services, Autoconfigure::createGranter);
 
         var splits = planner.getSplits();
@@ -164,98 +172,267 @@ class PlannerTest {
         Mockito.verify(wellknownService).getWellKnownConfigurationBlocking(Mockito.any(), Mockito.anyMap());
     }
 
-    @Test
-    void resolveKeysUsesBaseKeyForMatchingSplit() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void mappedKeysAreUsedDirectlyWithColdOrExpiredCache(boolean expired) {
+        var attributeService = Mockito.mock(AttributesServiceClientInterface.class);
+        String fqn = "https://example.com/attr/classification/value/public";
+        var mappedKey = SimpleKasKey.newBuilder()
+                .setKasUri("https://mapped.example.com")
+                .setPublicKey(SimpleKasPublicKey.newBuilder()
+                        .setKid("mapped-kid")
+                        .setAlgorithm(Algorithm.ALGORITHM_EC_P256)
+                        .setPem("mapped-pem"))
+                .build();
+        var response = GetKeyMappingsByFqnsResponse.newBuilder()
+                .putFqnKeyMappings(fqn, GetKeyMappingsByFqnsResponse.AttributeKeyMapping.newBuilder()
+                        .setRule(AttributeRuleTypeEnum.ATTRIBUTE_RULE_TYPE_ENUM_ANY_OF)
+                        .addKeys(mappedKey).build())
+                .build();
+        Mockito.when(attributeService.getKeyMappingsByFqnsBlocking(Mockito.any(), Mockito.anyMap()))
+                .thenReturn(TestUtil.successfulUnaryCall(response));
+
+        var cache = Mockito.spy(new KASKeyCache());
+        if (expired) {
+            cache.store(explicitKey("https://mapped.example.com", "mapped-kid", "ec:secp256r1", "old-pem", false));
+            cache.cache.values().iterator().next().timestamp = LocalDateTime.now().minusMinutes(10);
+        }
+        Mockito.clearInvocations(cache);
         var kas = Mockito.mock(SDK.KAS.class);
+        Mockito.when(kas.getKeyCache()).thenReturn(cache);
+        var wellknown = Mockito.mock(WellKnownServiceClientInterface.class);
+        var services = new FakeServicesBuilder().setAttributesService(attributeService)
+                .setWellknownService(wellknown).setKas(kas).build();
         var config = new Config.TDFConfig();
-        config.wrappingKeyType = KeyType.RSA2048Key;
-        var planner = plannerWithKas(config, kas);
-        var plan = List.of(new Autoconfigure.KeySplitTemplate(
-                "https://example.com/base_key", "", "thekid", KeyType.EC256Key));
+        config.attributes.add(new Autoconfigure.AttributeValueFQN(fqn));
+        // Even a configured key with the same URL and KID must not override the mapping.
+        config.kasInfoList.add(explicitKey("https://mapped.example.com", "mapped-kid", "ec:secp256r1", "explicit-pem", true));
+        config.kasInfoList.add(explicitKey("https://other.example.com", "other", null, null, true));
 
-        Map<String, List<Config.KASInfo>> resolved = planner.resolveKeys(plan, baseKey());
+        var splits = new Planner(config, services, Autoconfigure::createGranter).getSplits();
 
-        Assertions.assertThat(resolved).containsOnlyKeys("");
-        Assertions.assertThat(resolved.get("")).hasSize(1);
-        var kasInfo = resolved.get("").get(0);
-        Assertions.assertThat(kasInfo.URL).isEqualTo("https://example.com/base_key");
-        Assertions.assertThat(kasInfo.KID).isEqualTo("thekid");
-        Assertions.assertThat(kasInfo.PublicKey).isEqualTo("thepem");
-        Assertions.assertThat(kasInfo.Algorithm).isEqualTo("ec:secp256r1");
+        Assertions.assertThat(splits).containsOnlyKeys("");
+        Assertions.assertThat(splits.get("")).hasSize(1);
+        var result = splits.get("").get(0);
+        assertThat(result.URL).isEqualTo("https://mapped.example.com");
+        assertThat(result.KID).isEqualTo("mapped-kid");
+        assertThat(result.Algorithm).isEqualTo("ec:secp256r1");
+        assertThat(result.PublicKey).isEqualTo("mapped-pem");
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+        Mockito.verifyNoInteractions(cache, wellknown);
+        Mockito.verify(attributeService, Mockito.never()).getAttributeValuesByFqnsBlocking(Mockito.any(), Mockito.anyMap());
+    }
+
+    @Test
+    void mixedMappedAndUnmappedPolicyFailsRatherThanDroppingARecipient() {
+        var attribute = Attribute.newBuilder()
+                .setFqn("https://example.com/attr/classification")
+                .setRule(AttributeRuleTypeEnum.ATTRIBUTE_RULE_TYPE_ENUM_ANY_OF).build();
+        var mapped = io.opentdf.platform.policy.Value.newBuilder()
+                .setFqn("https://example.com/attr/classification/value/mapped")
+                .setAttribute(attribute)
+                .addKasKeys(SimpleKasKey.newBuilder().setKasUri("https://mapped.example.com")
+                        .setPublicKey(SimpleKasPublicKey.newBuilder().setKid("kid")
+                                .setAlgorithm(Algorithm.ALGORITHM_EC_P256).setPem("pem")))
+                .build();
+        var unmapped = io.opentdf.platform.policy.Value.newBuilder()
+                .setFqn("https://example.com/attr/classification/value/unmapped")
+                .setAttribute(attribute).build();
+        var config = new Config.TDFConfig();
+        config.attributeValues = List.of(mapped, unmapped);
+        var kas = Mockito.mock(SDK.KAS.class);
+        var wellknown = Mockito.mock(WellKnownServiceClientInterface.class);
+        var services = new FakeServicesBuilder().setKas(kas).setWellknownService(wellknown).build();
+
+        assertThatThrownBy(() -> new Planner(config, services, Autoconfigure::createGranter).getSplits())
+                .isInstanceOf(AutoConfigureException.class);
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+        Mockito.verifyNoInteractions(wellknown);
+    }
+
+    @Test
+    void unmappedFallbackPreservesEverySelectedExplicitKeyAtSameUrl() {
+        var kas = Mockito.mock(SDK.KAS.class);
+        var wellknown = wellknownService(Struct.getDefaultInstance());
+        var config = configWithUnmappedAttribute();
+        var first = explicitKey("https://kas.example.com", "kid-1", "rsa:2048", "pem-1", true);
+        var second = explicitKey("https://kas.example.com", "kid-2", "ec:secp256r1", "pem-2", true);
+        var third = explicitKey("https://kas.example.com", "kid-2", "ec:secp256r1", "pem-3", true);
+        var nonDefault = explicitKey("https://other.example.com", "kid-3", null, null, false);
+        config.kasInfoList.addAll(List.of(first, nonDefault, second, third));
+        var services = new FakeServicesBuilder().setWellknownService(wellknown).setKas(kas).build();
+
+        var splits = new Planner(config, services, Autoconfigure::createGranter).getSplits();
+
+        Assertions.assertThat(splits).hasSize(3);
+        Assertions.assertThat(splits.values()).allSatisfy(keys -> Assertions.assertThat(keys).hasSize(1));
+        Assertions.assertThat(splits.values().stream().flatMap(List::stream).collect(Collectors.toList()))
+                .extracting(k -> k.URL, k -> k.KID, k -> k.Algorithm, k -> k.PublicKey)
+                .containsExactlyInAnyOrder(
+                        tuple("https://kas.example.com", "kid-1", "rsa:2048", "pem-1"),
+                        tuple("https://kas.example.com", "kid-2", "ec:secp256r1", "pem-2"),
+                        tuple("https://kas.example.com", "kid-2", "ec:secp256r1", "pem-3"));
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+    }
+
+    @Test
+    void autoPlanUsesEachSplitPemEvenWhenDefaultsAreReordered() {
+        var config = configWithUnmappedAttribute();
+        config.kasInfoList.add(explicitKey("https://kas.example.com", "kid", "rsa:2048", "pem-1", true));
+        config.kasInfoList.add(explicitKey("https://kas.example.com", "kid", "rsa:2048", "pem-2", true));
+        var granter = Mockito.mock(Autoconfigure.Granter.class);
+        Mockito.when(granter.getSplits(Mockito.anyList(), Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
+            Supplier<Optional<SimpleKasKey>> baseKey = invocation.getArgument(2);
+            assertThat(baseKey.get()).isEmpty();
+            return List.of(
+                    new Autoconfigure.KeySplitTemplate("https://kas.example.com", "first", "kid", KeyType.RSA2048Key, "pem-2"),
+                    new Autoconfigure.KeySplitTemplate("https://kas.example.com", "second", "kid", KeyType.RSA2048Key, "pem-1"));
+        });
+        var kas = Mockito.mock(SDK.KAS.class);
+        var services = new FakeServicesBuilder().setWellknownService(wellknownService(Struct.getDefaultInstance()))
+                .setKas(kas).build();
+
+        var splits = new Planner(config, services, (s, c) -> granter).getSplits();
+
+        Assertions.assertThat(splits).containsOnlyKeys("first", "second");
+        Assertions.assertThat(splits.get("first")).extracting(k -> k.KID, k -> k.PublicKey)
+                .containsExactly(tuple("kid", "pem-2"));
+        Assertions.assertThat(splits.get("second")).extracting(k -> k.KID, k -> k.PublicKey)
+                .containsExactly(tuple("kid", "pem-1"));
         Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
     }
 
     @ParameterizedTest
-    @CsvSource({
-            "https://example.com/base_key, mapped-kid",
-            "https://example.com/base_key, ",
-            "https://other.example.com, thekid"
-    })
-    void resolveKeysUsesKasForNonBaseKeySplit(String kasUrl, String kid) {
+    @NullAndEmptySource
+    @ValueSource(strings = {"  "})
+    void autoPlanRejectsSplitWithoutPem(String pem) {
+        var granter = Mockito.mock(Autoconfigure.Granter.class);
+        Mockito.when(granter.getSplits(Mockito.anyList(), Mockito.any(), Mockito.any()))
+                .thenReturn(List.of(new Autoconfigure.KeySplitTemplate("https://kas.example.com", "", "kid", null, pem)));
         var kas = Mockito.mock(SDK.KAS.class);
-        Mockito.when(kas.getPublicKey(Mockito.any())).thenAnswer(invocation -> {
-            Config.KASInfo req = invocation.getArgument(0);
-            var ret = new Config.KASInfo();
-            ret.URL = req.URL;
-            ret.KID = req.KID == null ? "kas-default-kid" : req.KID;
-            ret.Algorithm = req.Algorithm;
-            ret.PublicKey = "kas-pem";
-            return ret;
-        });
-        var config = new Config.TDFConfig();
-        config.wrappingKeyType = KeyType.RSA2048Key;
-        var planner = plannerWithKas(config, kas);
-        var plan = List.of(new Autoconfigure.KeySplitTemplate(kasUrl, "split1", kid, null));
+        var services = new FakeServicesBuilder().setKas(kas).build();
 
-        Map<String, List<Config.KASInfo>> resolved = planner.resolveKeys(plan, baseKey());
-
-        var request = ArgumentCaptor.forClass(Config.KASInfo.class);
-        Mockito.verify(kas).getPublicKey(request.capture());
-        Assertions.assertThat(request.getValue().URL).isEqualTo(kasUrl);
-        Assertions.assertThat(request.getValue().KID).isEqualTo(kid);
-
-        Assertions.assertThat(resolved).containsOnlyKeys("split1");
-        var kasInfo = resolved.get("split1").get(0);
-        Assertions.assertThat(kasInfo.PublicKey).isEqualTo("kas-pem");
-        Assertions.assertThat(kasInfo.PublicKey).isNotEqualTo("thepem");
-    }
-
-    @Test
-    void resolveKeysUsesBaseKeyWhenSeededEntryHasDifferentKid() {
-        var kas = Mockito.mock(SDK.KAS.class);
-        var stale = new Config.KASInfo();
-        stale.URL = "https://example.com/base_key";
-        stale.KID = "old-kid";
-        stale.Algorithm = "ec:secp256r1";
-        stale.PublicKey = "old-pem";
-        var config = new Config.TDFConfig();
-        config.kasInfoList.add(stale);
-        var planner = plannerWithKas(config, kas);
-        var plan = List.of(new Autoconfigure.KeySplitTemplate(
-                "https://example.com/base_key", "", "thekid", KeyType.EC256Key));
-
-        Map<String, List<Config.KASInfo>> resolved = planner.resolveKeys(plan, baseKey());
-
-        var kasInfo = resolved.get("").get(0);
-        Assertions.assertThat(kasInfo.KID).isEqualTo("thekid");
-        Assertions.assertThat(kasInfo.PublicKey).isEqualTo("thepem");
+        assertThatThrownBy(() -> new Planner(new Config.TDFConfig(), services, (s, c) -> granter).getSplits())
+                .isInstanceOf(AutoConfigureException.class)
+                .hasMessageContaining("public key PEM");
         Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
     }
 
-    private static SimpleKasKey baseKey() {
-        return SimpleKasKey.newBuilder()
-                .setKasUri("https://example.com/base_key")
-                .setPublicKey(SimpleKasPublicKey.newBuilder()
-                        .setKid("thekid")
-                        .setAlgorithm(Algorithm.ALGORITHM_EC_P256)
-                        .setPem("thepem")
-                        .build())
-                .build();
+    @Test
+    void unmappedFallbackWithNoMarkedDefaultsUsesAllCompleteExplicitKeys() {
+        var kas = Mockito.mock(SDK.KAS.class);
+        var config = configWithUnmappedAttribute();
+        var first = explicitKey("https://first.example.com", "first", "rsa:2048", "pem-1", false);
+        var second = explicitKey("https://second.example.com", "second", null, "pem-2", false);
+        config.kasInfoList.addAll(List.of(first, second));
+        var services = new FakeServicesBuilder().setWellknownService(wellknownService(Struct.getDefaultInstance()))
+                .setKas(kas).build();
+
+        var splits = new Planner(config, services, Autoconfigure::createGranter).getSplits();
+
+        Assertions.assertThat(splits.values().stream().flatMap(List::stream).collect(Collectors.toList()))
+                .extracting(k -> k.URL, k -> k.KID, k -> k.Algorithm, k -> k.PublicKey)
+                .containsExactlyInAnyOrder(
+                        tuple("https://first.example.com", "first", "rsa:2048", "pem-1"),
+                        tuple("https://second.example.com", "second", null, "pem-2"));
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
     }
 
-    private static Planner plannerWithKas(Config.TDFConfig config, SDK.KAS kas) {
-        return new Planner(config, new FakeServicesBuilder().setKas(kas).build(),
-                (ignore1, ignored2) -> { throw new IllegalArgumentException("no granter needed"); });
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {"  "})
+    void unmappedFallbackRejectsIncompleteSelectedKeysWithoutDroppingRecipients(String missingPem) {
+        var kas = Mockito.mock(SDK.KAS.class);
+        var config = configWithUnmappedAttribute();
+        config.kasInfoList.add(explicitKey("https://first.example.com", "kid-1", null, "pem-1", true));
+        config.kasInfoList.add(explicitKey("https://second.example.com", "kid-2", null, missingPem, true));
+        var services = new FakeServicesBuilder().setWellknownService(wellknownService(Struct.getDefaultInstance()))
+                .setKas(kas).build();
+        assertThatThrownBy(() -> new Planner(config, services, Autoconfigure::createGranter).getSplits())
+                .isInstanceOf(AutoConfigureException.class)
+                .hasMessageContaining("explicit public key PEM");
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {"  "})
+    void unmappedFallbackRejectsMissingKasUrl(String missingUrl) {
+        var kas = Mockito.mock(SDK.KAS.class);
+        var config = configWithUnmappedAttribute();
+        config.kasInfoList.add(explicitKey(missingUrl, "kid", null, "pem", true));
+        var services = new FakeServicesBuilder().setWellknownService(wellknownService(Struct.getDefaultInstance()))
+                .setKas(kas).build();
+
+        assertThatThrownBy(() -> new Planner(config, services, Autoconfigure::createGranter).getSplits())
+                .isInstanceOf(AutoConfigureException.class)
+                .hasMessageContaining("explicit public key PEM");
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+    }
+
+    @Test
+    void unmappedFallbackRejectsIncompleteKeysWhenNoDefaultsAreMarked() {
+        var kas = Mockito.mock(SDK.KAS.class);
+        var config = configWithUnmappedAttribute();
+        config.kasInfoList.add(explicitKey("https://first.example.com", "kid-1", null, "pem-1", false));
+        config.kasInfoList.add(explicitKey("https://second.example.com", "kid-2", null, null, false));
+        var services = new FakeServicesBuilder().setWellknownService(wellknownService(Struct.getDefaultInstance()))
+                .setKas(kas).build();
+
+        assertThatThrownBy(() -> new Planner(config, services, Autoconfigure::createGranter).getSplits())
+                .isInstanceOf(AutoConfigureException.class)
+                .hasMessageContaining("explicit public key PEM");
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nullDefaultIsValidatedOnlyWhenFallbackIsNeeded(boolean hasBaseKey) {
+        var kas = Mockito.mock(SDK.KAS.class);
+        var config = configWithUnmappedAttribute();
+        config.kasInfoList.add(null);
+        var configuration = hasBaseKey ? baseKeyConfiguration(structuredBaseKey("rsa:2048")) : Struct.getDefaultInstance();
+        var services = new FakeServicesBuilder().setWellknownService(wellknownService(configuration)).setKas(kas).build();
+        var planner = new Planner(config, services, Autoconfigure::createGranter);
+
+        if (hasBaseKey) {
+            var splits = planner.getSplits();
+            Assertions.assertThat(splits).containsOnlyKeys("");
+            Assertions.assertThat(splits.get("")).extracting(k -> k.KID, k -> k.PublicKey)
+                    .containsExactly(tuple("thekid", "thepem"));
+        } else {
+            assertThatThrownBy(planner::getSplits).isInstanceOf(AutoConfigureException.class)
+                    .hasMessageContaining("explicit public key PEM");
+        }
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+    }
+
+    @Test
+    void unmappedFallbackUsesSingleExplicitKeyWithKid() {
+        var kas = Mockito.mock(SDK.KAS.class);
+        var config = configWithUnmappedAttribute();
+        var key = explicitKey("https://kas.example.com", "kid", "ec:secp256r1", "pem", false);
+        config.kasInfoList.add(key);
+        var services = new FakeServicesBuilder().setWellknownService(wellknownService(Struct.getDefaultInstance()))
+                .setKas(kas).build();
+
+        var splits = new Planner(config, services, Autoconfigure::createGranter).getSplits();
+
+        Assertions.assertThat(splits).containsOnlyKeys("");
+        Assertions.assertThat(splits.get(""))
+                .extracting(k -> k.URL, k -> k.KID, k -> k.Algorithm, k -> k.PublicKey)
+                .containsExactly(tuple("https://kas.example.com", "kid", "ec:secp256r1", "pem"));
+        Mockito.verify(kas, Mockito.never()).getPublicKey(Mockito.any());
+    }
+
+    private static Config.KASInfo explicitKey(String url, String kid, String algorithm, String pem, boolean isDefault) {
+        var key = new Config.KASInfo();
+        key.URL = url;
+        key.KID = kid;
+        key.Algorithm = algorithm;
+        key.PublicKey = pem;
+        key.Default = isDefault;
+        return key;
     }
 
     private static Config.TDFConfig configWithUnmappedAttribute() {
@@ -351,7 +528,7 @@ class PlannerTest {
     }
 
     @Test
-    void testFillingInKeysWithAutoConfigure() {
+    void testFillingInKeysForManualPlan() {
         var kas = Mockito.mock(SDK.KAS.class);
         Mockito.when(kas.getPublicKey(Mockito.any())).thenAnswer(invocation -> {
                 Config.KASInfo kasInfo = invocation.getArgument(0, Config.KASInfo.class);
@@ -376,7 +553,7 @@ class PlannerTest {
                 return ret;
         });
         var tdfConfig = new Config.TDFConfig();
-        tdfConfig.autoconfigure = true;
+        tdfConfig.autoconfigure = false;
         tdfConfig.wrappingKeyType = KeyType.RSA2048Key;
         tdfConfig.kasInfoList = List.of(
                 new Config.KASInfo() {{
@@ -393,7 +570,7 @@ class PlannerTest {
                 new Autoconfigure.KeySplitTemplate("https://kas2.example.com", "split2", "kid2", null),
                 new Autoconfigure.KeySplitTemplate("https://kas3.example.com", "split2", null, KeyType.EC384Key)
         );
-        Map<String, List<Config.KASInfo>> filledInPlan = planner.resolveKeys(plan, null);
+        Map<String, List<Config.KASInfo>> filledInPlan = planner.resolveKeys(plan);
         assertThat(filledInPlan.keySet().stream().collect(Collectors.toList())).asList().containsExactlyInAnyOrder("split1", "split2");
         assertThat(filledInPlan.get("split1")).asList().hasSize(2);
         var kasInfo1 = filledInPlan.get("split1").stream().filter(k -> "kid1".equals(k.KID)).findFirst().get();
@@ -433,9 +610,10 @@ class PlannerTest {
         var config = new Config.TDFConfig();
         config.kasInfoList.addAll(List.of(kas1, kas2, kas3));
 
-        List<String> result = Planner.defaultKases(config);
+        List<Config.KASInfo> result = Planner.selectedDefaultKases(config);
 
-        Assertions.assertThat(result).containsExactlyInAnyOrder("https://kas1.example.com", "https://kas3.example.com");
+        Assertions.assertThat(result).extracting(k -> k.URL)
+                .containsExactlyInAnyOrder("https://kas1.example.com", "https://kas3.example.com");
     }
 
     @Test
@@ -451,14 +629,15 @@ class PlannerTest {
         var config = new Config.TDFConfig();
         config.kasInfoList.addAll(List.of(kas1, kas2));
 
-        List<String> result = Planner.defaultKases(config);
-        Assertions.assertThat(result).containsExactlyInAnyOrder("https://kas1.example.com", "https://kas2.example.com");
+        List<Config.KASInfo> result = Planner.selectedDefaultKases(config);
+        Assertions.assertThat(result).extracting(k -> k.URL)
+                .containsExactlyInAnyOrder("https://kas1.example.com", "https://kas2.example.com");
     }
 
     @Test
     void returnsEmptyListIfNoKases() {
         var config = new Config.TDFConfig();
-        List<String> result = Planner.defaultKases(config);
+        List<Config.KASInfo> result = Planner.selectedDefaultKases(config);
         Assertions.assertThat(result).isEmpty();
     }
 

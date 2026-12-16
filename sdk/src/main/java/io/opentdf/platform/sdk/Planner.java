@@ -12,7 +12,6 @@ import io.opentdf.platform.wellknownconfiguration.WellKnownServiceClientInterfac
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -21,7 +20,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
@@ -44,42 +42,49 @@ public class Planner {
     }
 
     Map<String, List<Config.KASInfo>> getSplits() {
-        List<Autoconfigure.KeySplitTemplate> splitPlan;
-        SimpleKasKey baseKey = null;
         if (tdfConfig.autoconfigure) {
             if (tdfConfig.splitPlan != null && !tdfConfig.splitPlan.isEmpty()) {
                 throw new IllegalArgumentException("cannot use autoconfigure with a split plan provided in the TDFConfig");
             }
-            Plan plan = getAutoconfigurePlan(services, tdfConfig);
-            splitPlan = plan.splits;
-            baseKey = plan.baseKey;
-        } else if (tdfConfig.splitPlan == null || tdfConfig.splitPlan.isEmpty()) {
+            return getAutoconfigurePlan();
+        }
+
+        List<Autoconfigure.KeySplitTemplate> splitPlan;
+        if (tdfConfig.splitPlan == null || tdfConfig.splitPlan.isEmpty()) {
             splitPlan = generatePlanFromProvidedKases(tdfConfig.kasInfoList);
         } else {
             splitPlan = tdfConfig.splitPlan.stream()
                     .map(k -> new Autoconfigure.KeySplitTemplate(k.kas, k.splitID, null, null))
                     .collect(Collectors.toList());
         }
-
         if (splitPlan.isEmpty()) {
             throw new SDK.KasInfoMissing("no plan was constructed via autoconfigure, explicit split plan or provided kases");
         }
-        return resolveKeys(splitPlan, baseKey);
+        return resolveKeys(splitPlan);
     }
 
-    private Plan getAutoconfigurePlan(SDK.Services services, Config.TDFConfig tdfConfig) {
+    private Map<String, List<Config.KASInfo>> getAutoconfigurePlan() {
         Autoconfigure.Granter granter = granterFactory.apply(services, tdfConfig);
+        List<Autoconfigure.KeySplitTemplate> splits = granter.getSplits(
+                selectedDefaultKases(tdfConfig), Planner::getUUID,
+                () -> fetchBaseKey(services.wellknown()));
 
-        // The granter calls the supplier only if it needs the base key, so this stays null otherwise.
-        var fetchedBaseKey = new AtomicReference<SimpleKasKey>();
-
-        var splits = granter.getSplits(defaultKases(tdfConfig), Planner::getUUID, () -> {
-            Optional<SimpleKasKey> fetched = fetchBaseKey(services.wellknown());
-            fetchedBaseKey.set(fetched.orElse(null));
-            return fetched;
-        });
-
-        return new Plan(splits, fetchedBaseKey.get());
+        if (splits.isEmpty()) {
+            throw new SDK.KasInfoMissing("no plan was constructed via autoconfigure, explicit split plan or provided kases");
+        }
+        Map<String, List<Config.KASInfo>> conjunction = new HashMap<>();
+        for (var split : splits) {
+            if (isMissing(split.pem)) {
+                throw new AutoConfigureException("autoconfigure key is missing a public key PEM; configure a mapped key, base key, or explicit public key PEM");
+            }
+            var key = new Config.KASInfo();
+            key.URL = split.kas;
+            key.KID = split.kid;
+            key.Algorithm = split.keyType == null ? null : split.keyType.toString();
+            key.PublicKey = split.pem;
+            conjunction.computeIfAbsent(split.splitID, s -> new ArrayList<>()).add(key);
+        }
+        return conjunction;
     }
 
     List<Autoconfigure.KeySplitTemplate> generatePlanFromProvidedKases(List<Config.KASInfo> kases) {
@@ -171,7 +176,7 @@ public class Planner {
         return value == null || value.isBlank();
     }
 
-    Map<String, List<Config.KASInfo>> resolveKeys(List<Autoconfigure.KeySplitTemplate> splitPlan, @Nullable SimpleKasKey baseKey) {
+    Map<String, List<Config.KASInfo>> resolveKeys(List<Autoconfigure.KeySplitTemplate> splitPlan) {
         Map<String, List<Config.KASInfo>> conjunction = new HashMap<>();
         var latestKASInfo = new HashMap<String, Config.KASInfo>();
         // Seed anything passed in manually
@@ -182,31 +187,16 @@ public class Planner {
         }
 
         for (var splitInfo: splitPlan) {
-            // Public key was passed in with kasInfoList
-            // TODO First look up in attribute information / add to split plan?
             Config.KASInfo ki = latestKASInfo.get(splitInfo.kas);
             if (ki == null || ki.PublicKey == null || ki.PublicKey.isBlank() || (splitInfo.kid != null && !splitInfo.kid.equals(ki.KID))) {
-                if (baseKey != null && isBaseKeySplit(splitInfo, baseKey)) {
-                    // get PEM from the base key directly
-                    // asking KAS by algorithm would not be correct
-                    // since KAS would only return its default key
-                    // which may be different from the base key
-                    ki = Config.KASInfo.fromSimpleKasKey(baseKey);
-                } else {
-                    // get public key from KAS server or key cache
-                    // based on (URL+Algorithm+KID) combination
-                    // this is the case for attributes
-                    // for grants, the public key would be fetched from KAS server by algorithm only
-                    // see KASClient.getPublicKey method
-                    logger.info("no public key provided for KAS at {}, retrieving", splitInfo.kas);
-                    var getKI = new Config.KASInfo();
-                    getKI.URL = splitInfo.kas;
-                    getKI.KID = splitInfo.kid;
-                    getKI.Algorithm = splitInfo.keyType == null
-                            ? (tdfConfig.wrappingKeyType == null ? null : tdfConfig.wrappingKeyType.toString())
-                            : splitInfo.keyType.toString();
-                    ki = services.kas().getPublicKey(getKI);
-                }
+                logger.info("no public key provided for KAS at {}, retrieving", splitInfo.kas);
+                var getKI = new Config.KASInfo();
+                getKI.URL = splitInfo.kas;
+                getKI.KID = splitInfo.kid;
+                getKI.Algorithm = splitInfo.keyType == null
+                        ? (tdfConfig.wrappingKeyType == null ? null : tdfConfig.wrappingKeyType.toString())
+                        : splitInfo.keyType.toString();
+                ki = services.kas().getPublicKey(getKI);
                 latestKASInfo.put(splitInfo.kas, ki);
             }
             conjunction.computeIfAbsent(splitInfo.splitID, s -> new ArrayList<>()).add(ki);
@@ -214,41 +204,9 @@ public class Planner {
         return conjunction;
     }
 
-    static List<String> defaultKases(Config.TDFConfig config) {
-        List<String> allk = new ArrayList<>();
-        List<String> defk = new ArrayList<>();
-
-        for (Config.KASInfo kasInfo : config.kasInfoList) {
-            if (kasInfo.Default != null && kasInfo.Default) {
-                defk.add(kasInfo.URL);
-            } else if (defk.isEmpty()) {
-                allk.add(kasInfo.URL);
-            }
-        }
-        return defk.isEmpty() ? allk : defk;
-    }
-
-    /**
-     * Returns whether a split targets the discovered base key: same KAS URL and the base key's KID.
-     * Guards against wrapping unrelated splits with the base key.
-     * @param split   the split to check
-     * @param baseKey the base key from the well-known configuration
-     * @return true if the split should be wrapped with the base key
-     */
-    private static boolean isBaseKeySplit(Autoconfigure.KeySplitTemplate split, SimpleKasKey baseKey) {
-        return split.kas.equals(baseKey.getKasUri())
-                && baseKey.getPublicKey().getKid().equals(split.kid);
-    }
-
-    private static final class Plan {
-        final List<Autoconfigure.KeySplitTemplate> splits;
-
-        @Nullable
-        final SimpleKasKey baseKey;
-
-        Plan(List<Autoconfigure.KeySplitTemplate> splits, @Nullable SimpleKasKey baseKey) {
-            this.splits = splits;
-            this.baseKey = baseKey;
-        }
+    static List<Config.KASInfo> selectedDefaultKases(Config.TDFConfig config) {
+        List<Config.KASInfo> defaults = config.kasInfoList.stream()
+                .filter(k -> k != null && Boolean.TRUE.equals(k.Default)).collect(Collectors.toList());
+        return defaults.isEmpty() ? config.kasInfoList : defaults;
     }
 }
